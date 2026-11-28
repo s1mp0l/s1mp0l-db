@@ -1,6 +1,8 @@
 # S1MP0L Database
 
-A simple database written in Go from scratch for learning database internals.
+A small database engine written in Go from scratch to learn database internals. Currently it implements the bottom layer (fixed-size 4 KB pages and a disk manager); the rest of the stack is planned in the roadmap below.
+
+**Status:** early-stage learning project: storage layer only, no tests yet, standard library only, Go 1.24.
 
 ## What's Already Implemented ✅
 
@@ -10,7 +12,7 @@ A simple database written in Go from scratch for learning database internals.
 - **Basic Operations**: create, read, write pages
 
 ```bash
-go run main.go  # Run tests
+go run main.go  # runs a page write/read round-trip demo
 ```
 
 ## Why These Components Are Important?
@@ -25,7 +27,7 @@ go run main.go  # Run tests
 - Provides abstraction over file operations
 - Ensures data persistence
 
-## Next Steps 🔄
+## Roadmap 🔄 (not implemented yet)
 
 ### 2. Buffer Pool Manager (Page Cache in Memory)
 **Why needed?** Disk operations are slow, so pages need to be cached in memory.
@@ -89,7 +91,7 @@ go run main.go  # Run tests
 
 ```bash
 # Install Go (if not installed)
-sudo snap install go --classic
+# requires Go 1.24+ (https://go.dev/dl/)
 
 # Run the database
 go run main.go
