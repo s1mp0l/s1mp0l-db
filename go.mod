@@ -1,3 +1,3 @@
-module s1mp0l-db
+module github.com/s1mp0l/s1mp0l-db
 
-go 1.24.4
+go 1.24

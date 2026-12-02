@@ -4,8 +4,8 @@ Goal: a relational database written in Go that follows PostgreSQL's design
 wherever reasonable, with **ACID guarantees built in from the start** rather
 than added at the end.
 
-The existing code (`pkg/storage`, ~250 lines) is treated as a prototype and
-will be replaced in milestone M0.
+**Status:** M0–M3 are done (see the per-milestone status lines below); M4 is
+next. The original prototype (`pkg/storage`) has been replaced.
 
 ## Guiding principles
 
@@ -74,32 +74,38 @@ everything else under `internal/`.
 
 Each milestone has a "done when" criterion.
 
-### M0 — Foundation
+### M0 — Foundation ✅ done
 - New module layout, GitHub Actions CI (`go vet`, `go test -race`, staticcheck).
 - `storage/vfs`: OS implementation + in-memory/fault-injecting implementation
   (drop unsynced writes, torn writes, fsync errors).
 - Page format with header, checksums, line pointers.
 - **Done when:** page round-trip and checksum/torn-write tests pass.
 
-### M1 — Storage manager & buffer pool
+### M1 — Storage manager & buffer pool ✅ done
 - `smgr`: relation files, extend/read/write by `(rel, blockNo)` with `ReadAt/WriteAt`.
 - Buffer pool: clock-sweep, pin/unpin, dirty tracking, page latches.
 - **Done when:** concurrent stress test under `-race` passes; eviction never drops a pinned or unflushed page.
 
-### M2 — Heap & tuples
+### M2 — Heap & tuples ✅ done
 - Data types: `bool, int4, int8, float8, text/varchar, timestamp`, NULL bitmap.
 - Tuple format with PG-like header (`xmin, xmax, cid, ctid, infomask`).
 - Heap: insert, fetch by TID, sequential scan, simple free-space map.
 - **Done when:** a million rows can be inserted and scanned back.
 
-### M3 — WAL & crash recovery (Atomicity + Durability)
+### M3 — WAL & crash recovery (Atomicity + Durability) ✅ done
 - WAL records with LSN, CRC, page LSN, WAL-before-data rule in buffer pool.
 - Heap operations WAL-logged; full-page images on first change after checkpoint.
 - Checkpoints, redo recovery on startup.
 - **Done when:** randomized crash tests (fault-injecting VFS + real `kill -9`)
   always recover to a state containing every acknowledged write and nothing torn.
+- **Status:** `wal` (log storage), `xlog` (control file, FPIs, checkpoints,
+  recovery, RMSmgr create records, hint-bit FPIs), heap WAL logging/redo
+  (`access/heap/wal.go`), crash tests in `internal/test/crash` (MemFS torn
+  writes incl. crashes during recovery, and real SIGKILL of a child process).
+  Not yet WAL-logged: relation drop/truncate (no callers yet); the FSM is
+  unlogged by design.
 
-### M4 — Transactions & MVCC (Isolation + Atomicity)
+### M4 — Transactions & MVCC (Isolation + Atomicity) — next
 - XID allocation, CLOG (WAL-logged), commit/abort.
 - Snapshots, visibility rules, UPDATE = new version + `xmax` on old one, DELETE = `xmax`.
 - Write-write conflicts: wait for the other transaction, then re-check
