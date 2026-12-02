@@ -1,0 +1,206 @@
+# INSERT forms, defaults and assignment coercion.
+
+statement ok
+CREATE TABLE t (id int, name text DEFAULT 'anon', score float8 DEFAULT 1.5, tag varchar(4), created timestamp DEFAULT '2024-01-01')
+
+statement ok
+INSERT INTO t VALUES (1, 'a', 2.5, 'x', '2024-05-05 10:00:00')
+
+# Missing trailing columns get their defaults.
+statement ok
+INSERT INTO t VALUES (2)
+
+statement ok
+INSERT INTO t (tag, id) VALUES ('yy', 3)
+
+statement ok
+INSERT INTO t VALUES (4, DEFAULT, DEFAULT, NULL, DEFAULT)
+
+statement ok
+INSERT INTO t DEFAULT VALUES
+
+query ITRTT rowsort
+SELECT * FROM t
+----
+1 a 2.5 x 2024-05-05 10:00:00
+2 anon 1.5 NULL 2024-01-01 00:00:00
+3 anon 1.5 yy 2024-01-01 00:00:00
+4 anon 1.5 NULL 2024-01-01 00:00:00
+NULL anon 1.5 NULL 2024-01-01 00:00:00
+
+# Multi-row VALUES and the command tag.
+statement ok
+CREATE TABLE m (a int, b text)
+
+query IT rowsort
+INSERT INTO m VALUES (1, 'x'), (2, 'y'), (3, NULL) RETURNING *
+----
+1 x
+2 y
+3 NULL
+
+# INSERT ... SELECT, including from the same table (sees only old rows).
+statement ok
+INSERT INTO m SELECT a + 10, b FROM m
+
+query IT rowsort
+SELECT * FROM m
+----
+1 x
+11 x
+12 y
+13 NULL
+2 y
+3 NULL
+
+statement ok
+INSERT INTO m (b) SELECT 'z' WHERE false
+
+statement ok
+INSERT INTO m (a) VALUES (100) RETURNING a * 2 AS doubled
+
+query I colnames
+INSERT INTO m (a) VALUES (101), (102) RETURNING a * 2 AS doubled
+----
+doubled
+202
+204
+
+# Assignment coercion.
+statement ok
+CREATE TABLE c (i int, i8 bigint, f float8, v varchar(3), t text, b bool, ts timestamp)
+
+statement ok
+INSERT INTO c VALUES ('42', 9000000000, 1, 'ab ', 123, 'true', '2020-01-02 03:04:05')
+
+statement ok
+INSERT INTO c (i, f) VALUES (2.6, '2.5e1')
+
+statement ok
+INSERT INTO c (i8, t) VALUES (7, 3.5)
+
+query IIRTTBT rowsort
+SELECT * FROM c
+----
+3 NULL 25 NULL NULL NULL NULL
+42 9000000000 1 ab  123 t 2020-01-02 03:04:05
+NULL 7 NULL NULL 3.5 NULL NULL
+
+# varchar(n): excess characters are an error unless they are spaces.
+statement error 22001 value too long for type character varying\(3\)
+INSERT INTO c (v) VALUES ('abcd')
+
+statement ok
+INSERT INTO c (v) VALUES ('abc   ')
+
+statement ok
+INSERT INTO c (v) VALUES ('abcdef'::varchar(3))
+
+query T rowsort
+SELECT v FROM c WHERE v IS NOT NULL
+----
+abc
+abc
+ab 
+
+statement error 42804 column "i" is of type integer but expression is of type boolean
+INSERT INTO c (i) VALUES (true)
+
+statement error 42804 column "b" is of type boolean but expression is of type integer
+INSERT INTO c (b) VALUES (1)
+
+statement error 42804 column "ts" is of type timestamp without time zone but expression is of type integer
+INSERT INTO c (ts) VALUES (5)
+
+statement error 22P02 invalid input syntax for type integer: "x"
+INSERT INTO c (i) VALUES ('x')
+
+statement error 22003 integer out of range
+INSERT INTO c (i) VALUES (9000000000)
+
+statement error 22003
+INSERT INTO c (i8) VALUES (1e30)
+
+# Column list errors.
+statement error 42703 column "nope" of relation "c" does not exist
+INSERT INTO c (nope) VALUES (1)
+
+statement error 42701 column "i" specified more than once
+INSERT INTO c (i, i) VALUES (1, 2)
+
+statement error 42601 INSERT has more expressions than target columns
+INSERT INTO c (i) VALUES (1, 2)
+
+statement error 42601 INSERT has more target columns than expressions
+INSERT INTO c (i, f) VALUES (1)
+
+statement error 42601 INSERT has more expressions than target columns
+INSERT INTO m VALUES (1, 'a', 3)
+
+statement error 42601 INSERT has more target columns than expressions
+INSERT INTO m (a, b) SELECT 1
+
+statement error 42601 VALUES lists must all be the same length
+INSERT INTO m VALUES (1, 'a'), (2)
+
+statement error 42601 syntax error at or near "DEFAULT"
+INSERT INTO m VALUES (1 + DEFAULT, 'a')
+
+statement error 42P01 relation "nope" does not exist
+INSERT INTO nope VALUES (1)
+
+statement error 42501 permission denied for table pg_class
+INSERT INTO pg_class (oid) VALUES (1)
+
+statement error 42703
+INSERT INTO m VALUES (a, 'x')
+
+# A failing row aborts the whole multi-row INSERT (statement atomicity).
+statement ok
+CREATE TABLE atom (a int NOT NULL)
+
+statement error 23502
+INSERT INTO atom VALUES (1), (2), (NULL), (4)
+
+statement error 22012
+INSERT INTO atom SELECT 10 / (3 - a) FROM (VALUES (1), (2), (3)) AS v(a)
+
+query I
+SELECT a FROM atom
+----
+
+# INSERT with alias and RETURNING referencing it.
+query I
+INSERT INTO atom AS x VALUES (5) RETURNING x.a
+----
+5
+
+# Volatile defaults are evaluated per row (at INSERT time).
+statement ok
+CREATE TABLE vol (a int, r timestamp DEFAULT clock_timestamp())
+
+statement ok
+INSERT INTO vol (a) VALUES (1), (2), (3)
+
+query B
+SELECT r IS NOT NULL AND r <= clock_timestamp() FROM vol LIMIT 1
+----
+t
+
+# INSERT ... SELECT keeps untyped literals unknown, so they are coerced to the column types.
+statement ok
+CREATE TABLE unk (a int, ts timestamp, v varchar(2))
+
+statement ok
+INSERT INTO unk SELECT '7', '2024-01-01', NULL
+
+statement error 22P02
+INSERT INTO unk (a) SELECT 'x'
+
+statement error 22001
+INSERT INTO unk (v) SELECT 'abc'
+
+query ITT
+SELECT * FROM unk
+----
+7 2024-01-01 00:00:00 NULL

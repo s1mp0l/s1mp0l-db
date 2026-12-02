@@ -1,0 +1,451 @@
+# Isolation scenarios with two sessions (connections a and b), mirroring
+# PostgreSQL's documented behaviour at Read Committed and Repeatable Read.
+
+statement ok
+CREATE TABLE acct (id int, bal int)
+
+statement ok
+INSERT INTO acct VALUES (1, 100), (2, 200)
+
+# --- No dirty reads.
+connection a
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE acct SET bal = 0 WHERE id = 1
+
+connection b
+
+query I
+SELECT bal FROM acct WHERE id = 1
+----
+100
+
+connection a
+
+statement ok
+ROLLBACK
+
+# --- Read Committed: non-repeatable reads and phantoms are possible.
+connection a
+
+statement ok
+BEGIN ISOLATION LEVEL READ COMMITTED
+
+query I
+SELECT bal FROM acct WHERE id = 1
+----
+100
+
+connection b
+
+statement ok
+UPDATE acct SET bal = 110 WHERE id = 1
+
+statement ok
+INSERT INTO acct VALUES (3, 300)
+
+connection a
+
+query I
+SELECT bal FROM acct WHERE id = 1
+----
+110
+
+query I rowsort
+SELECT id FROM acct
+----
+1
+2
+3
+
+statement ok
+COMMIT
+
+# --- Repeatable Read: one snapshot for the whole transaction.
+connection a
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query I
+SELECT bal FROM acct WHERE id = 1
+----
+110
+
+connection b
+
+statement ok
+UPDATE acct SET bal = 120 WHERE id = 1
+
+statement ok
+DELETE FROM acct WHERE id = 3
+
+connection a
+
+query II rowsort
+SELECT id, bal FROM acct
+----
+1 110
+2 200
+3 300
+
+statement ok
+COMMIT
+
+query II rowsort
+SELECT id, bal FROM acct
+----
+1 120
+2 200
+
+# --- Lost update prevented in Read Committed: the second updater waits,
+# then re-evaluates on the committed row (EvalPlanQual): 120 + 10 + 20.
+connection a
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE acct SET bal = bal + 10 WHERE id = 1
+
+connection b
+
+blocking
+query I
+UPDATE acct SET bal = bal + 20 WHERE id = 1 RETURNING bal
+----
+150
+
+connection a
+
+statement ok
+COMMIT
+
+connection b
+
+query I
+SELECT bal FROM acct WHERE id = 1
+----
+150
+
+# --- Repeatable Read: the second updater fails with a serialization error.
+connection a
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE acct SET bal = bal + 1 WHERE id = 1
+
+connection b
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query I
+SELECT bal FROM acct WHERE id = 1
+----
+150
+
+blocking
+statement error 40001 could not serialize access due to concurrent update
+UPDATE acct SET bal = bal + 100 WHERE id = 1
+
+connection a
+
+statement ok
+COMMIT
+
+connection b
+
+statement error 25P02
+SELECT 1
+
+statement ok
+ROLLBACK
+
+query I
+SELECT bal FROM acct WHERE id = 1
+----
+151
+
+# --- If the first updater rolls back, the waiting one proceeds even in Repeatable Read.
+connection a
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE acct SET bal = 0 WHERE id = 2
+
+connection b
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+blocking
+query I
+UPDATE acct SET bal = bal + 1 WHERE id = 2 RETURNING bal
+----
+201
+
+connection a
+
+statement ok
+ROLLBACK
+
+connection b
+
+statement ok
+COMMIT
+
+# --- EvalPlanQual re-checks WHERE on the new row version (PostgreSQL's
+# "hits" example): the DELETE waits, then finds that no row qualifies any more.
+statement ok
+CREATE TABLE website (hits int)
+
+statement ok
+INSERT INTO website VALUES (9), (10)
+
+connection a
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE website SET hits = hits + 1
+
+connection b
+
+blocking
+query I
+DELETE FROM website WHERE hits = 10 RETURNING hits
+----
+
+connection a
+
+statement ok
+COMMIT
+
+connection b
+
+query I rowsort
+SELECT hits FROM website
+----
+10
+11
+
+# --- A concurrently deleted row is skipped by UPDATE in Read Committed.
+connection a
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM website WHERE hits = 10
+
+connection b
+
+blocking
+query I
+UPDATE website SET hits = 0 WHERE hits < 100 RETURNING hits
+----
+0
+
+connection a
+
+statement ok
+COMMIT
+
+connection b
+
+query I
+SELECT hits FROM website
+----
+0
+
+# --- SELECT FOR UPDATE waits; NOWAIT fails at once.
+connection a
+
+statement ok
+BEGIN
+
+query I
+SELECT id FROM acct WHERE id = 1 FOR UPDATE
+----
+1
+
+connection b
+
+statement error 55P03
+SELECT id FROM acct WHERE id = 1 FOR UPDATE NOWAIT
+
+query I
+SELECT id FROM acct WHERE id <= 2 ORDER BY id FOR UPDATE SKIP LOCKED
+----
+2
+
+blocking
+query II
+SELECT id, bal FROM acct WHERE id = 1 FOR UPDATE
+----
+1 1000
+
+connection a
+
+statement ok
+UPDATE acct SET bal = 1000 WHERE id = 1
+
+statement ok
+COMMIT
+
+# (Deadlocks are tested in Go: which transaction is the victim depends on timing.)
+
+# --- DDL waits for readers: DROP TABLE needs AccessExclusive.
+connection a
+
+statement ok
+BEGIN
+
+query I
+SELECT hits FROM website
+----
+0
+
+connection b
+
+blocking
+statement ok
+DROP TABLE website
+
+connection a
+
+statement ok
+COMMIT
+
+connection b
+
+statement error 42P01
+SELECT * FROM website
+
+# --- Concurrent CREATE TABLE of the same name: the second waits and then fails.
+connection a
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE dup (a int)
+
+connection b
+
+blocking
+statement error 42P07 relation "dup" already exists
+CREATE TABLE dup (b int)
+
+connection a
+
+statement ok
+COMMIT
+
+# ... and succeeds if the first rolls back.
+connection a
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE dup2 (a int)
+
+connection b
+
+blocking
+statement ok
+CREATE TABLE dup2 (b text)
+
+connection a
+
+statement ok
+ROLLBACK
+
+connection b
+
+query T colnames
+SELECT * FROM dup2
+----
+b
+
+# --- Write skew is possible: SERIALIZABLE is snapshot isolation until SSI (M10).
+statement ok
+CREATE TABLE oncall (name text, on_call bool)
+
+statement ok
+INSERT INTO oncall VALUES ('x', true), ('y', true)
+
+connection a
+
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query T
+SELECT name FROM oncall WHERE on_call AND name <> 'x'
+----
+y
+
+connection b
+
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query T
+SELECT name FROM oncall WHERE on_call AND name <> 'y'
+----
+x
+
+statement ok
+UPDATE oncall SET on_call = false WHERE name = 'y'
+
+connection a
+
+statement ok
+UPDATE oncall SET on_call = false WHERE name = 'x'
+
+statement ok
+COMMIT
+
+connection b
+
+statement ok
+COMMIT
+
+query T
+SELECT name FROM oncall WHERE on_call
+----
+
+# --- statement_timeout cancels a lock wait.
+connection a
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE oncall SET on_call = true
+
+connection b
+
+statement ok
+SET statement_timeout = 100
+
+statement error 57014 canceling statement due to statement timeout
+UPDATE oncall SET on_call = false
+
+statement ok
+SET statement_timeout = 0
+
+connection a
+
+statement ok
+COMMIT

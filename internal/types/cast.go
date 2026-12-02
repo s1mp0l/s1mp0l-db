@@ -10,7 +10,9 @@ import "math"
 //     nearest, ties to even (rint); NaN and out-of-range values fail with
 //     "integer out of range" / "bigint out of range".
 //   - bool <-> int4: true = 1, false = 0; any non-zero integer is true.
-//   - any type -> text/varchar uses the output function (Format);
+//   - boolean -> text/varchar yields "true"/"false" (PostgreSQL's booltext;
+//     the output function used by Format yields "t"/"f");
+//   - any other type -> text/varchar uses the output function (Format);
 //     text/varchar -> any type uses the input function (Parse).
 //   - varchar(n): explicit casts silently truncate to n characters, as in
 //     PostgreSQL.
@@ -31,11 +33,11 @@ func Cast(d Datum, to ID, typmod int32) (Datum, error) {
 		if from == Varchar {
 			return NewText(d.s), nil
 		}
-		return NewText(Format(d)), nil
+		return NewText(castToString(d)), nil
 	case Varchar:
 		s := d.s
 		if !from.IsString() {
-			s = Format(d)
+			s = castToString(d)
 		}
 		s, _ = coerceVarchar(s, typmod, true)
 		return NewVarchar(s), nil
@@ -86,4 +88,15 @@ func Cast(d Datum, to ID, typmod int32) (Datum, error) {
 		}
 	}
 	return Datum{}, errorf(CodeCannotCoerce, "cannot cast type %s to %s", from.Name(), FormatType(to, typmod))
+}
+
+// castToString renders a non-string datum for a cast to text or varchar.
+func castToString(d Datum) string {
+	if d.typ == Bool {
+		if d.Bool() {
+			return "true"
+		}
+		return "false"
+	}
+	return Format(d)
 }

@@ -99,7 +99,9 @@ type Visibility interface {
 	// Visible reports whether the tuple t stored at tid is visible. It is
 	// called with the tuple's buffer share-locked, and t aliases the
 	// buffer: Visible must not modify t, retain it, or acquire buffer
-	// locks.
+	// locks (other than leaf locks that are never held while acquiring
+	// another buffer lock, such as the commit-log page locks of package
+	// txn/clog).
 	Visible(tid tuple.TID, t tuple.Tuple) bool
 }
 

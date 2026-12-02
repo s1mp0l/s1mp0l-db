@@ -1,6 +1,10 @@
 package types
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/s1mp0l/s1mp0l-db/internal/errs"
+)
 
 // Code is a PostgreSQL SQLSTATE error code.
 type Code string
@@ -36,6 +40,9 @@ type Error struct {
 
 // Error returns the message.
 func (e *Error) Error() string { return e.Message }
+
+// SQLState returns the code, so that errs.CodeOf recognises type errors.
+func (e *Error) SQLState() errs.Code { return errs.Code(e.Code) }
 
 func errorf(code Code, format string, args ...any) *Error {
 	return &Error{Code: code, Message: fmt.Sprintf(format, args...)}

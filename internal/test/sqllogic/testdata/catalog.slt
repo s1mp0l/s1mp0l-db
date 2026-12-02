@@ -1,0 +1,126 @@
+# The system catalogs are ordinary tables.
+
+query T rowsort
+SELECT relname FROM pg_class WHERE relnamespace = 11
+----
+pg_attrdef
+pg_attribute
+pg_class
+pg_constraint
+pg_database
+pg_namespace
+pg_type
+
+query IT rowsort
+SELECT oid, nspname FROM pg_namespace
+----
+11 pg_catalog
+2200 public
+
+query T
+SELECT datname FROM pg_database
+----
+postgres
+
+query IT rowsort
+SELECT oid, typname FROM pg_type
+----
+1043 varchar
+1114 timestamp
+16 bool
+20 int8
+23 int4
+25 text
+701 float8
+
+statement ok
+CREATE TABLE cat_t (a int NOT NULL DEFAULT 7, b varchar(10), CONSTRAINT pos CHECK (a > 0))
+
+query TTIIBB colnames
+SELECT c.relname, a.attname, a.attnum, a.atttypmod, a.attnotnull, a.atthasdef
+FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+WHERE c.relname = 'cat_t' ORDER BY a.attnum
+----
+relname attname attnum atttypmod attnotnull atthasdef
+cat_t a 1 -1 t t
+cat_t b 2 10 f f
+
+query T
+SELECT adbin FROM pg_attrdef d JOIN pg_class c ON c.oid = d.adrelid WHERE c.relname = 'cat_t'
+----
+7
+
+query TTT
+SELECT conname, contype, conbin FROM pg_constraint WHERE conname = 'pos'
+----
+pos c (a > 0)
+
+query B
+SELECT oid >= 16384 FROM pg_class WHERE relname = 'cat_t'
+----
+t
+
+# Uncommitted DDL is visible only to its own transaction.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE cat_new (x int)
+
+query T
+SELECT relname FROM pg_class WHERE relname = 'cat_new'
+----
+cat_new
+
+connection other
+
+query T
+SELECT relname FROM pg_class WHERE relname = 'cat_new'
+----
+
+connection default
+
+statement ok
+COMMIT
+
+connection other
+
+query T
+SELECT relname FROM pg_class WHERE relname = 'cat_new'
+----
+cat_new
+
+connection default
+
+statement ok
+DROP TABLE cat_new
+
+query I
+SELECT oid FROM pg_class WHERE relname = 'cat_new'
+----
+
+query I
+SELECT attnum FROM pg_attribute a JOIN pg_class c ON a.attrelid = c.oid WHERE c.relname = 'cat_new'
+----
+
+# Catalogs are read-only for DML.
+statement error 42501
+DELETE FROM pg_attribute
+
+statement error 42501
+UPDATE pg_type SET typname = 'x'
+
+# Qualified catalog names and EXPLAIN.
+query I
+SELECT count FROM (SELECT 1 AS count FROM pg_catalog.pg_database) s
+----
+1
+
+query T
+EXPLAIN SELECT a FROM cat_t WHERE a > 1 ORDER BY b
+----
+Project: a
+  ->  Sort (Key: b)
+        ->  Project: a, b
+              ->  Filter: (a > 1)
+                    ->  Seq Scan on cat_t

@@ -1,0 +1,183 @@
+# UPDATE, DELETE and RETURNING.
+
+statement ok
+CREATE TABLE acc (id int, owner text, bal int)
+
+statement ok
+INSERT INTO acc VALUES (1, 'a', 100), (2, 'b', 50), (3, 'c', 0), (4, NULL, NULL)
+
+query ITI
+UPDATE acc SET bal = bal + 10 WHERE id = 2 RETURNING *
+----
+2 b 60
+
+# SET expressions see the old row; several columns at once.
+query IIT rowsort
+UPDATE acc SET id = id * 10, bal = id, owner = owner || '!' WHERE bal IS NOT NULL RETURNING id, bal, owner
+----
+10 1 a!
+20 2 b!
+30 3 c!
+
+query ITI rowsort
+SELECT * FROM acc
+----
+10 a! 1
+20 b! 2
+30 c! 3
+4 NULL NULL
+
+# Swapping values.
+statement ok
+UPDATE acc SET owner = CAST(bal AS text), bal = length(owner) WHERE id = 10
+
+query TI
+SELECT owner, bal FROM acc WHERE id = 10
+----
+1 2
+
+# WHERE matching nothing, NULL predicates.
+query I
+UPDATE acc SET bal = 0 WHERE bal > 1000 RETURNING id
+----
+
+statement ok
+UPDATE acc SET bal = 0 WHERE NULL
+
+# Table alias.
+statement ok
+UPDATE acc AS x SET bal = x.bal + 1 WHERE x.id = 20
+
+statement error 42P01 missing FROM-clause entry for table "acc"
+UPDATE acc AS x SET bal = acc.bal WHERE x.id = 20
+
+query I
+SELECT bal FROM acc WHERE id = 20
+----
+3
+
+# Each row is updated once even though new versions are appended to the scanned table.
+statement ok
+UPDATE acc SET bal = bal + 1
+
+query II rowsort
+SELECT id, bal FROM acc
+----
+10 3
+20 4
+30 4
+4 NULL
+
+# Errors.
+statement error 42703 column "nope" of relation "acc" does not exist
+UPDATE acc SET nope = 1
+
+statement error 42601 multiple assignments to same column "bal"
+UPDATE acc SET bal = 1, bal = 2
+
+statement error 42804 column "bal" is of type integer but expression is of type boolean
+UPDATE acc SET bal = true
+
+statement error 42804 argument of WHERE must be type boolean, not type integer
+UPDATE acc SET bal = 1 WHERE 1
+
+statement error 22012
+UPDATE acc SET bal = 1 / (bal - 4)
+
+# The failed statement left no partial update.
+query II rowsort
+SELECT id, bal FROM acc
+----
+10 3
+20 4
+30 4
+4 NULL
+
+statement error 0A000
+UPDATE acc SET bal = 1 FROM acc AS other
+
+statement error 42501
+UPDATE pg_class SET relname = 'x'
+
+# DELETE.
+query IT
+DELETE FROM acc WHERE id = 30 RETURNING id, owner
+----
+30 c!
+
+statement ok
+DELETE FROM acc WHERE bal IS NULL
+
+query I
+SELECT id FROM acc ORDER BY id
+----
+10
+20
+
+statement ok
+DELETE FROM acc AS a WHERE a.id = 999
+
+statement error 0A000
+DELETE FROM acc USING acc AS b
+
+statement error 42501
+DELETE FROM pg_class
+
+query I rowsort
+DELETE FROM acc RETURNING id
+----
+10
+20
+
+query I
+SELECT id FROM acc
+----
+
+# RETURNING with expressions and *.
+statement ok
+INSERT INTO acc VALUES (1, 'z', 5)
+
+query TIB colnames
+UPDATE acc SET bal = bal * 2 RETURNING owner AS who, bal, bal > 5 AS big
+----
+who bal big
+z 10 t
+
+query ITII colnames
+DELETE FROM acc RETURNING *, bal + 1
+----
+id owner bal ?column?
+1 z 10 11
+
+# Updates inside a transaction are visible to its later statements.
+statement ok
+INSERT INTO acc VALUES (1, 'q', 1)
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE acc SET bal = 2
+
+statement ok
+UPDATE acc SET bal = bal * 10
+
+query I
+SELECT bal FROM acc
+----
+20
+
+statement ok
+DELETE FROM acc
+
+query I
+SELECT count FROM (SELECT 1 AS count FROM acc) s
+----
+
+statement ok
+ROLLBACK
+
+query I
+SELECT bal FROM acc
+----
+1

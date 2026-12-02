@@ -1,0 +1,372 @@
+# Transaction blocks, failed-transaction behaviour, settings.
+
+statement ok
+CREATE TABLE t (a int)
+
+# COMMIT makes changes durable, ROLLBACK discards them.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+COMMIT
+
+statement ok
+START TRANSACTION
+
+statement ok
+INSERT INTO t VALUES (2)
+
+statement ok
+ROLLBACK
+
+query I
+SELECT a FROM t
+----
+1
+
+# END and ABORT are synonyms.
+statement ok
+BEGIN WORK
+
+statement ok
+INSERT INTO t VALUES (3)
+
+statement ok
+END
+
+statement ok
+BEGIN TRANSACTION
+
+statement ok
+INSERT INTO t VALUES (4)
+
+statement ok
+ABORT
+
+query I rowsort
+SELECT a FROM t
+----
+1
+3
+
+# Warnings for misplaced transaction commands.
+statement notice there is no transaction in progress
+COMMIT
+
+statement notice there is no transaction in progress
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement notice there is already a transaction in progress
+BEGIN
+
+statement ok
+COMMIT
+
+# An error aborts the block: later commands fail with 25P02 until ROLLBACK.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (5)
+
+statement error 22012
+SELECT 1 / 0
+
+statement error 25P02 current transaction is aborted, commands ignored until end of transaction block
+SELECT 1
+
+statement error 25P02
+INSERT INTO t VALUES (6)
+
+statement error 25P02
+SHOW transaction_isolation
+
+statement error 25P02
+BEGIN; SELECT 1
+
+statement ok
+ROLLBACK
+
+query I rowsort
+SELECT a FROM t
+----
+1
+3
+
+# COMMIT of a failed block rolls back (tag ROLLBACK).
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (7)
+
+statement error 42P01
+SELECT * FROM nope
+
+statement ok
+COMMIT
+
+query I rowsort
+SELECT a FROM t
+----
+1
+3
+
+# Autocommit: a failing statement is rolled back entirely, the session is not in a failed state.
+statement error 22012
+INSERT INTO t SELECT 10 / (a - 3) FROM t
+
+statement ok
+SELECT 1
+
+query I rowsort
+SELECT a FROM t
+----
+1
+3
+
+# A multi-statement script: statements before the error are committed (autocommit per statement).
+statement error 22012
+INSERT INTO t VALUES (8); SELECT 1/0; INSERT INTO t VALUES (9)
+
+query I rowsort
+SELECT a FROM t
+----
+1
+3
+8
+
+# Isolation level settings.
+query T
+SHOW transaction_isolation
+----
+read committed
+
+query T
+SHOW default_transaction_isolation
+----
+read committed
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query T
+SHOW transaction_isolation
+----
+repeatable read
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
+
+query T
+SHOW TRANSACTION ISOLATION LEVEL
+----
+serializable
+
+statement ok
+SELECT 1
+
+statement error 25001 SET TRANSACTION ISOLATION LEVEL must be called before any query
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+SELECT 1
+
+# Setting the same level again is allowed.
+statement ok
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED
+
+statement ok
+COMMIT
+
+statement notice SET TRANSACTION can only be used in transaction blocks
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ
+
+statement ok
+BEGIN ISOLATION LEVEL READ UNCOMMITTED
+
+query T
+SHOW transaction_isolation
+----
+read committed
+
+statement ok
+COMMIT
+
+statement ok
+SET default_transaction_isolation = 'repeatable read'
+
+query T
+SHOW transaction_isolation
+----
+repeatable read
+
+statement ok
+BEGIN
+
+statement ok
+SET transaction_isolation TO 'read committed'
+
+query T
+SHOW transaction_isolation
+----
+read committed
+
+statement ok
+COMMIT
+
+statement ok
+RESET default_transaction_isolation
+
+query T
+SHOW default_transaction_isolation
+----
+read committed
+
+statement error 22023 invalid value for parameter "default_transaction_isolation"
+SET default_transaction_isolation = 'chaos'
+
+statement error 42704 unrecognized configuration parameter "nope"
+SET nope = 1
+
+statement error 42704
+SHOW nope
+
+statement error 55P02
+SET server_version = '1'
+
+query T colnames
+SHOW server_version
+----
+server_version
+16.0
+
+# SET inside a rolled-back block is undone; SET LOCAL lasts until the block ends.
+statement ok
+BEGIN
+
+statement ok
+SET application_name = 'inner'
+
+statement ok
+ROLLBACK
+
+query T
+SHOW application_name
+----
+(empty)
+
+statement ok
+BEGIN
+
+statement ok
+SET LOCAL application_name = 'local'
+
+query T
+SHOW application_name
+----
+local
+
+statement ok
+COMMIT
+
+query T
+SHOW application_name
+----
+(empty)
+
+statement ok
+SET application_name = 'kept'
+
+query T
+SHOW application_name
+----
+kept
+
+statement notice SET LOCAL can only be used in transaction blocks
+SET LOCAL application_name = 'x'
+
+# Read-only transactions.
+statement ok
+BEGIN READ ONLY
+
+query I rowsort
+SELECT a FROM t
+----
+1
+3
+8
+
+statement error 25006 cannot execute INSERT in a read-only transaction
+INSERT INTO t VALUES (100)
+
+statement ok
+ROLLBACK
+
+statement ok
+SET default_transaction_read_only = on
+
+statement error 25006 cannot execute CREATE TABLE in a read-only transaction
+CREATE TABLE ro (a int)
+
+statement ok
+BEGIN READ WRITE
+
+statement ok
+INSERT INTO t VALUES (10)
+
+statement ok
+COMMIT
+
+statement ok
+SET default_transaction_read_only = off
+
+# Savepoints are not supported (and fail the block).
+statement ok
+BEGIN
+
+statement error 0A000
+SAVEPOINT s1
+
+statement error 25P02
+SELECT 1
+
+statement ok
+ROLLBACK
+
+# COMMIT AND CHAIN starts a new block with the same characteristics.
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+statement ok
+COMMIT AND CHAIN
+
+query T
+SHOW transaction_isolation
+----
+repeatable read
+
+statement ok
+ROLLBACK
+
+# statement_timeout cancels long waits (57014).
+statement ok
+SET statement_timeout = 0
