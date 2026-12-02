@@ -461,6 +461,19 @@ type ShowStmt struct {
 	Name string
 }
 
+// DeallocateStmt is DEALLOCATE [PREPARE] {name | ALL}.
+type DeallocateStmt struct {
+	Loc
+	Name string // "" with All
+	All  bool
+}
+
+// DiscardStmt is DISCARD {ALL | PLANS | SEQUENCES | TEMP | TEMPORARY}.
+type DiscardStmt struct {
+	Loc
+	Target string // "all", "plans", "sequences" or "temp"
+}
+
 // ExplainOption is one EXPLAIN option, e.g. ANALYZE or COSTS false.
 type ExplainOption struct {
 	Loc
@@ -778,6 +791,8 @@ func (*SetStmt) stmtNode()                 {}
 func (*ResetStmt) stmtNode()               {}
 func (*ShowStmt) stmtNode()                {}
 func (*ExplainStmt) stmtNode()             {}
+func (*DeallocateStmt) stmtNode()          {}
+func (*DiscardStmt) stmtNode()             {}
 
 func (*TableRef) tableExprNode()    {}
 func (*SubqueryRef) tableExprNode() {}

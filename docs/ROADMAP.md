@@ -4,7 +4,7 @@ Goal: a relational database written in Go that follows PostgreSQL's design
 wherever reasonable, with **ACID guarantees built in from the start** rather
 than added at the end.
 
-**Status:** M0–M5 are done (see the per-milestone status lines below); M6 is
+**Status:** M0–M6 are done (see the per-milestone status lines below); M7 is
 next. The original prototype (`pkg/storage`) has been replaced.
 
 ## Guiding principles
@@ -166,13 +166,58 @@ Each milestone has a "done when" criterion.
   enforcement of PRIMARY KEY/UNIQUE (M7); savepoints; FOR SHARE / FOR KEY
   SHARE (no multixacts); ALTER TABLE and other DDL; `numeric`, `date`,
   `interval`, `timestamptz` types; implicit transaction blocks for
-  multi-statement query strings (M6: `Session.Exec` runs statements of a
-  script in separate transactions, like `psql -f`); streaming results
-  (rows are materialized); EXPLAIN ANALYZE and costs.
+  multi-statement query strings (done in M6: `Session.ExecSimple`;
+  `Session.Exec` still runs the statements of a script in separate
+  transactions, like `psql -f`); streaming results (rows are
+  materialized); EXPLAIN ANALYZE and costs.
 
-### M6 — PostgreSQL wire protocol
+### M6 — PostgreSQL wire protocol ✅ done
 - Startup, simple query protocol, error codes (SQLSTATE), multiple sessions.
 - **Done when:** `psql` connects, and a Go test suite runs through `pgx`.
+- **Status:** `server/pgwire` speaks protocol 3.0 over TCP and Unix
+  sockets. Startup: SSLRequest/GSSENCRequest declined ('N'),
+  NegotiateProtocolVersion for 3.x > 3.0 and `_pq_.` options, startup
+  settings and `options=-c name=value` as session defaults, trust /
+  clear-text / MD5 / SCRAM-SHA-256 authentication, unknown database →
+  3D000, ParameterStatus for PostgreSQL's GUC_REPORT set (server_version,
+  server/client_encoding, DateStyle, TimeZone, integer_datetimes,
+  standard_conforming_strings, application_name, ...; re-reported when
+  changed), BackendKeyData, `MaxConnections` → 53300. Simple query with
+  PostgreSQL's implicit-transaction rules for multi-statement strings
+  (`Session.ExecSimple`), RowDescription with type OIDs, typlen, typmod,
+  table OID and column number, ErrorResponse (S/V/C/M/D/P) and
+  NoticeResponse (filtered by `client_min_messages`). The extended
+  protocol was done ahead of M10: Parse (parameter type inference),
+  Bind (text and binary parameters and results for bool, int2/4/8,
+  float4/8, text/varchar, timestamp), Describe, Execute with row limits
+  (PortalSuspended), Close, Sync, Flush, skip-to-Sync after errors, one
+  implicit transaction per batch, portals destroyed when their
+  transaction ends; `DEALLOCATE`, `DISCARD`. CancelRequest cancels the
+  running statement (57014, including lock waits); Terminate and lost
+  connections roll back; `Server.Shutdown` (SIGINT/SIGTERM in
+  `cmd/s1mp0ld`) ends every connection with FATAL 57P01, and the server
+  checkpoints and closes the database. `cmd/s1mp0ld` is the real server
+  (`-D`, `-listen`, `-unix`, `-max-connections`, `-auth`, `-users`).
+  Tests: protocol-level tests with pgproto3 (startup, malformed and
+  oversized messages, simple and extended flows, portal lifetime,
+  shutdown, limits) and a pgx suite run in every query-exec mode
+  including the simple protocol (DDL/DML, parameter and result types,
+  binary/text formats, errors, transactions, batches, prepared
+  statements, notices, large results, concurrent bank transfers,
+  deadlocks, cancellation, restart persistence). Checked by hand with
+  psql 17 (connect, `\conninfo`, DDL/DML, errors with positions,
+  transaction blocks, `\bind`, Ctrl-C cancel, SCRAM, Unix socket,
+  shutdown while a transaction is open).
+  Deferred: SSL/GSS encryption; COPY; the function-call protocol;
+  cursors (`DECLARE`/`FETCH`, so no psql `FETCH_COUNT`); streaming
+  results (an Execute materializes the whole result, row limits only
+  chunk the output); the catalog views and functions psql's `\d`
+  commands query (`pg_catalog.pg_am`, `OPERATOR(...)` syntax, regex
+  operators, `format_type`, ...) — the embedded shell `cmd/s1mp0l` has
+  `\d`/`\dt`; error positions for analyzer errors (only syntax errors
+  carry P); client encodings other than UTF8 and SQL_ASCII; SQL-level
+  `PREPARE`/`EXECUTE`; protocol 3.2 (longer cancel keys);
+  `pg_hba.conf`-style per-host rules.
 
 ### M7 — B+tree indexes
 - WAL-logged B+tree with concurrent access (Lehman–Yao right-links).
@@ -193,7 +238,9 @@ Each milestone has a "done when" criterion.
 
 ### M10 — Serializable & extended protocol
 - Serializable Snapshot Isolation (SSI) via predicate (SIREAD) locks.
-- Extended query protocol, prepared statements, `COPY`.
+- Extended query protocol, prepared statements, `COPY`. (Extended protocol
+  and protocol-level prepared statements were done in M6; SQL-level
+  `PREPARE`/`EXECUTE` and `COPY` remain.)
 
 ### Later / out of scope for now
 TOAST (large values), replication, partitioning, parallel query, extensions.

@@ -119,7 +119,7 @@ func Walk(v Visitor, node Node) {
 	// Utility statements
 	case *BeginStmt, *CommitStmt, *RollbackStmt, *SavepointStmt,
 		*ReleaseSavepointStmt, *RollbackToSavepointStmt, *SetTransactionStmt,
-		*ResetStmt, *ShowStmt:
+		*ResetStmt, *ShowStmt, *DeallocateStmt, *DiscardStmt:
 	case *SetStmt:
 		walkExprs(v, n.Values)
 	case *ExplainStmt:
