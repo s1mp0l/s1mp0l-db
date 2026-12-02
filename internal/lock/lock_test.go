@@ -41,7 +41,7 @@ func queueLen(m *Manager, tag Tag) int {
 
 func waitQueued(t *testing.T, m *Manager, tag Tag, n int) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for queueLen(m, tag) != n {
 		if time.Now().After(deadline) {
 			t.Fatalf("queue of %v never reached %d:\n%s", tag, n, m.Dump())
@@ -55,7 +55,7 @@ func recv(t *testing.T, ch <-chan error) error {
 	select {
 	case err := <-ch:
 		return err
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("timed out waiting for Acquire")
 		return nil
 	}
@@ -264,7 +264,7 @@ func expectOneVictim(t *testing.T, m *Manager, chans map[Owner]<-chan error) Own
 			default:
 				t.Fatalf("owner %d: unexpected %v", r.o, r.err)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(30 * time.Second):
 			t.Fatalf("stuck (victim=%d):\n%s", victim, m.Dump())
 		}
 	}

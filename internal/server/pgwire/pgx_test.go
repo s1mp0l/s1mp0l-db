@@ -716,7 +716,7 @@ func TestDeadlockSurfaced(t *testing.T) {
 		_, err := txA.Exec(ctx, "UPDATE dl SET v = 1 WHERE id = 2")
 		errA <- err
 	}()
-	time.Sleep(50 * time.Millisecond)
+	ts.waitLockWaiters(1) // A waits for the row lock of B
 	_, errB := txB.Exec(ctx, "UPDATE dl SET v = 2 WHERE id = 1")
 	ea := <-errA
 	// Exactly one of them is the deadlock victim.
@@ -755,10 +755,19 @@ func TestCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, mode := range []pgx.QueryExecMode{pgx.QueryExecModeSimpleProtocol, pgx.QueryExecModeCacheStatement} {
-		cctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		// Cancel once the UPDATE is really waiting for the row lock (a
+		// fixed deadline could fire before the statement reached the
+		// server, and the cancel request would find nothing to cancel).
+		cctx, cancel := context.WithCancel(ctx)
+		errc := make(chan error, 1)
+		go func() {
+			_, err := waiter.Exec(cctx, "UPDATE lk SET id = $1", mode, 3)
+			errc <- err
+		}()
+		ts.waitLockWaiters(1)
 		start := time.Now()
-		_, err = waiter.Exec(cctx, "UPDATE lk SET id = $1", mode, 3)
 		cancel()
+		err = <-errc
 		if pe := pgErr(err); pe == nil || pe.Code != "57014" || pe.Message != "canceling statement due to user request" {
 			t.Fatalf("%s: err %v", mode, err)
 		}
@@ -853,7 +862,7 @@ func TestShutdownCancelsRunningStatement(t *testing.T) {
 		_, err := waiter.Exec(ctx, "UPDATE sd SET id = 3")
 		errc <- err
 	}()
-	time.Sleep(100 * time.Millisecond)
+	ts.waitLockWaiters(1) // the waiter is blocked on the row lock
 	ts.stop()
 	wantCode(t, <-errc, "57P01")
 	if !waiter.IsClosed() {

@@ -36,8 +36,10 @@
 // Several sessions: "connection <name>" switches to the named session
 // (created on first use; the initial one is "default"). A record preceded
 // by a line "blocking" is expected to block (e.g. waiting for a row lock):
-// the runner checks that it has not finished after a short while and
-// moves on; its outcome is checked against the record when its session is
+// the runner checks that it really waits for a lock (with a LockTracker;
+// otherwise that it has not finished after a short while) and moves on;
+// after each further record the runner lets woken blocked statements run
+// to their end or their next lock wait before going on. Its outcome is checked against the record when its session is
 // used next (or at the end of the file). "halt" ends the file.
 package sqllogic
 
@@ -49,9 +51,11 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/s1mp0l/s1mp0l-db/internal/errs"
+	"github.com/s1mp0l/s1mp0l-db/internal/lock"
 	"github.com/s1mp0l/s1mp0l-db/internal/sql/session"
 	"github.com/s1mp0l/s1mp0l-db/internal/types"
 )
@@ -220,34 +224,134 @@ type conn struct {
 	sess    *session.Session
 	reqs    chan string
 	resps   chan outcome
-	pending *Record // a blocking record whose outcome is not checked yet
+	pending *Record  // a blocking record whose outcome is not checked yet
+	out     *outcome // the pending record's outcome, if already received
 }
+
+// connKey is the context key under which a conn's statements run, so
+// that a LockTracker can attribute lock waits to it.
+type connKey struct{}
 
 func newConn(db *session.DB) *conn {
 	c := &conn{sess: db.NewSession(), reqs: make(chan string), resps: make(chan outcome, 1)}
+	ctx := context.WithValue(context.Background(), connKey{}, c)
 	go func() {
 		for sql := range c.reqs {
-			res, err := c.sess.Exec(context.Background(), sql)
+			res, err := c.sess.Exec(ctx, sql)
 			c.resps <- outcome{res, err}
 		}
 	}()
 	return c
 }
 
+// finished reports (without blocking) whether the statement in flight on
+// c has finished; its outcome is then in c.out.
+func (c *conn) finished() bool {
+	if c.out != nil {
+		return true
+	}
+	select {
+	case out := <-c.resps:
+		c.out = &out
+		return true
+	default:
+		return false
+	}
+}
+
+// LockTracker is a lock manager (a txn.Locker) that records which runner
+// connection each lock request comes from, so that the runner can tell
+// when a statement really waits for a lock (see Runner). Open the
+// database with it as catalog.Options.Txn.Locks. It changes nothing in
+// the behaviour of the lock manager.
+type LockTracker struct {
+	*lock.Manager
+
+	mu        sync.Mutex
+	acquiring map[*conn]map[lock.Owner]int // requests in Acquire, by conn
+}
+
+// NewLockTracker returns a tracker around a new lock manager.
+func NewLockTracker(opts lock.Options) *LockTracker {
+	return &LockTracker{Manager: lock.NewManager(opts), acquiring: map[*conn]map[lock.Owner]int{}}
+}
+
+// Acquire is lock.Manager.Acquire, recording the request while it is in
+// progress if it comes from a runner connection.
+func (l *LockTracker) Acquire(ctx context.Context, owner lock.Owner, tag lock.Tag, mode lock.Mode) error {
+	c, _ := ctx.Value(connKey{}).(*conn)
+	if c == nil {
+		return l.Manager.Acquire(ctx, owner, tag, mode)
+	}
+	l.mu.Lock()
+	owners := l.acquiring[c]
+	if owners == nil {
+		owners = map[lock.Owner]int{}
+		l.acquiring[c] = owners
+	}
+	owners[owner]++
+	l.mu.Unlock()
+	defer func() {
+		l.mu.Lock()
+		if owners[owner]--; owners[owner] == 0 {
+			delete(owners, owner)
+		}
+		if len(owners) == 0 {
+			delete(l.acquiring, c)
+		}
+		l.mu.Unlock()
+	}()
+	return l.Manager.Acquire(ctx, owner, tag, mode)
+}
+
+// waiting reports whether a statement of c is waiting in the lock
+// manager's queue (as opposed to running or being granted a lock).
+func (l *LockTracker) waiting(c *conn) bool {
+	l.mu.Lock()
+	owners := make([]lock.Owner, 0, len(l.acquiring[c]))
+	for o := range l.acquiring[c] {
+		owners = append(owners, o)
+	}
+	l.mu.Unlock()
+	for _, o := range owners {
+		if len(l.Manager.WaitsFor(o)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // Runner runs records against a database.
+//
+// If the database's lock manager is a LockTracker, blocking records are
+// handled deterministically: a "blocking" statement must actually wait in
+// the lock manager's queue (the runner polls for that, and fails if it
+// finishes instead), and before each record (and at the end) the runner
+// waits until every other pending blocking statement is either finished
+// or waiting for a lock again. So after a statement that releases a lock
+// (e.g. COMMIT), the woken statement runs to its end (or its next wait)
+// before any other session proceeds, and a statement can never be
+// mistaken for blocked while it is merely slow, whatever the scheduling.
+// Without a tracker the runner falls back to timing: a blocking record
+// must not finish within BlockDelay.
 type Runner struct {
 	DB *session.DB
-	// Timeout bounds how long a non-blocking record may take.
+	// Timeout bounds how long a non-blocking record may take, how long a
+	// blocking record may take to reach its lock wait, and how long a
+	// woken blocking record may run.
 	Timeout time.Duration
-	// BlockDelay is how long a blocking record must stay unfinished.
+	// BlockDelay is how long a blocking record must stay unfinished
+	// (only without a LockTracker).
 	BlockDelay time.Duration
 
+	locks *LockTracker // nil: timing-based blocking
 	conns map[string]*conn
 }
 
 // NewRunner returns a runner for db.
 func NewRunner(db *session.DB) *Runner {
-	return &Runner{DB: db, Timeout: 30 * time.Second, BlockDelay: 100 * time.Millisecond, conns: map[string]*conn{}}
+	lt, _ := db.Catalog().Manager().Locks().(*LockTracker)
+	return &Runner{DB: db, Timeout: 30 * time.Second, BlockDelay: 100 * time.Millisecond, locks: lt, conns: map[string]*conn{}}
 }
 
 func (r *Runner) conn(name string) *conn {
@@ -286,6 +390,10 @@ func (r *Runner) settle(c *conn) error {
 		return nil
 	}
 	c.pending = nil
+	if out := c.out; out != nil {
+		c.out = nil
+		return check(rec, *out)
+	}
 	select {
 	case out := <-c.resps:
 		return check(rec, out)
@@ -294,24 +402,40 @@ func (r *Runner) settle(c *conn) error {
 	}
 }
 
+// quiesce waits until the pending blocking statement of every connection
+// is finished or waiting for a lock (only with a LockTracker).
+func (r *Runner) quiesce() error {
+	if r.locks == nil {
+		return nil
+	}
+	for _, c := range r.conns {
+		if c.pending == nil {
+			continue
+		}
+		deadline := time.Now().Add(r.Timeout)
+		for !c.finished() && !r.locks.waiting(c) {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("%s: blocking statement neither finished nor waited for a lock within %v after being woken",
+					c.pending.pos(), r.Timeout)
+			}
+			time.Sleep(100 * time.Microsecond)
+		}
+	}
+	return nil
+}
+
 // Run executes one record and returns an error describing a mismatch.
 func (r *Runner) Run(rec *Record) error {
 	c := r.conn(rec.Conn)
 	if err := r.settle(c); err != nil {
 		return err
 	}
+	if err := r.quiesce(); err != nil {
+		return err
+	}
 	c.reqs <- rec.SQL
 	if rec.Blocking {
-		select {
-		case out := <-c.resps:
-			if err := check(rec, out); err != nil {
-				return err
-			}
-			return fmt.Errorf("%s: statement was expected to block but finished", rec.pos())
-		case <-time.After(r.BlockDelay):
-			c.pending = rec
-			return nil
-		}
+		return r.runBlocking(c, rec)
 	}
 	select {
 	case out := <-c.resps:
@@ -320,6 +444,44 @@ func (r *Runner) Run(rec *Record) error {
 		// The session is stuck; abandon it.
 		delete(r.conns, rec.Conn)
 		return fmt.Errorf("%s: statement did not finish within %v (blocked?)", rec.pos(), r.Timeout)
+	}
+}
+
+// runBlocking waits until the blocking record just sent to c waits for a
+// lock (or, without a LockTracker, has not finished within BlockDelay)
+// and leaves it pending.
+func (r *Runner) runBlocking(c *conn, rec *Record) error {
+	blockedErr := func(out outcome) error {
+		if err := check(rec, out); err != nil {
+			return err
+		}
+		return fmt.Errorf("%s: statement was expected to block but finished", rec.pos())
+	}
+	if r.locks == nil {
+		select {
+		case out := <-c.resps:
+			return blockedErr(out)
+		case <-time.After(r.BlockDelay):
+			c.pending = rec
+			return nil
+		}
+	}
+	deadline := time.Now().Add(r.Timeout)
+	for {
+		if c.finished() {
+			out := *c.out
+			c.out = nil
+			return blockedErr(out)
+		}
+		if r.locks.waiting(c) {
+			c.pending = rec
+			return nil
+		}
+		if time.Now().After(deadline) {
+			delete(r.conns, rec.Conn)
+			return fmt.Errorf("%s: blocking statement neither finished nor waited for a lock within %v", rec.pos(), r.Timeout)
+		}
+		time.Sleep(100 * time.Microsecond)
 	}
 }
 

@@ -141,7 +141,7 @@ type result[T any] struct {
 // waitBlocked waits until tx is waiting for a lock.
 func (e *env) waitBlocked(t testing.TB, tx *txn.Txn) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for len(e.locks.WaitsFor(tx.Owner())) == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("transaction did not block")
@@ -155,7 +155,7 @@ func get[T any](t testing.TB, ch chan result[T]) result[T] {
 	select {
 	case r := <-ch:
 		return r
-	case <-time.After(10 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("session did not finish")
 	}
 	panic("unreachable")
@@ -531,18 +531,66 @@ func TestEvalPlanQualRecheck(t *testing.T) {
 	})
 	e.waitBlocked(t, t3)
 	must(t, t1.Commit())
-	r2 := get(t, ch)
-	must(t, r2.err)
-	if r2.v != 0 {
-		t.Fatalf("WHERE val=1 updated %d rows after they became 2", r2.v)
+	// t2 waited on the old version of row 1 (holding its tuple lock, t3
+	// queued behind it). When t1 commits, both find the row updated and
+	// follow the update chain to the new version, which is no longer
+	// protected by that tuple lock: they race for it (as in PostgreSQL,
+	// where EvalPlanQual locks the latest version). Either t2 locks it
+	// first, rechecks, skips both rows and finishes while t3 waits for t2;
+	// or t3 updates it first and t2 waits for t3. Wait until one of the
+	// two happened (not for a fixed order, which would hang in the second
+	// case: t2 would wait for t3 and t3 is only committed later).
+	checkR2 := func(r2 result[int]) {
+		t.Helper()
+		must(t, r2.err)
+		if r2.v != 0 {
+			t.Fatalf("WHERE val=1 updated %d rows after they became 2", r2.v)
+		}
 	}
-	must(t, t2.Commit())
-	r3 := get(t, ch3)
-	must(t, r3.err)
-	if r3.v != 2 {
-		t.Fatalf("WHERE val>=1 updated %d rows", r3.v)
+	checkR3 := func(r3 result[int]) {
+		t.Helper()
+		must(t, r3.err)
+		if r3.v != 2 {
+			t.Fatalf("WHERE val>=1 updated %d rows", r3.v)
+		}
 	}
-	must(t, t3.Commit())
+	waitsForT3 := func() bool {
+		for _, o := range e.locks.WaitsFor(t2.Owner()) {
+			if o == t3.Owner() {
+				return true
+			}
+		}
+		return false
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	var r2 result[int]
+	t2First := false
+	for !t2First {
+		select {
+		case r2 = <-ch:
+			t2First = true
+			continue
+		default:
+		}
+		if waitsForT3() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("t2 neither finished nor waits for t3:\n%s", e.locks.Dump())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if t2First {
+		checkR2(r2)
+		must(t, t2.Commit())
+		checkR3(get(t, ch3))
+		must(t, t3.Commit())
+	} else {
+		checkR3(get(t, ch3))
+		must(t, t3.Commit())
+		checkR2(get(t, ch))
+		must(t, t2.Commit())
+	}
 	if got := e.committedRead(t); !eqMap(got, map[int64]int64{1: 12, 2: 12}) {
 		t.Fatalf("final %v", got)
 	}
