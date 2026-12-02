@@ -6,10 +6,10 @@
 //
 // # Startup
 //
-// Open registers the heap, xact and clog resource managers, opens the
+// Open registers the heap, btree, xact and clog resource managers, opens the
 // xlog engine (running crash recovery if needed) and returns a Manager.
-// Alternatively register with RegisterRM (plus heap.RegisterRM), call
-// xlog.Open and NewManager.
+// Alternatively register with RegisterRM (plus heap.RegisterRM and
+// btree.RegisterRM), call xlog.Open and NewManager.
 //
 // # Transaction ids
 //
