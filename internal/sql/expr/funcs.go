@@ -2,6 +2,7 @@ package expr
 
 import (
 	"math"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -206,11 +207,20 @@ func init() {
 			}
 			return types.NewTimestamp(ctx.txnTime()), nil
 		}})
+	// System information.
+	addFunc(&Function{Name: "version", Result: types.Text, Strict: true, Volatility: Stable,
+		Fn: func(_ *EvalContext, _ []types.Datum) (types.Datum, error) {
+			return types.NewText(VersionString), nil
+		}})
 	addFunc(&Function{Name: "clock_timestamp", Result: ts, Strict: true, Volatility: Volatile,
 		Fn: func(_ *EvalContext, _ []types.Datum) (types.Datum, error) {
 			return types.NewTimestamp(TimestampFromTime(time.Now())), nil
 		}})
 }
+
+// VersionString is the result of version(), worded like PostgreSQL's.
+var VersionString = "PostgreSQL 16.0 (s1mp0l) on " + runtime.GOARCH + "-" + runtime.GOOS +
+	", compiled by " + runtime.Version() + ", 64-bit"
 
 // pgEpochUnixMicro is 2000-01-01 00:00:00 UTC in Unix microseconds.
 const pgEpochUnixMicro = 946684800 * 1000000

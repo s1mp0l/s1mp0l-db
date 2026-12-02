@@ -93,8 +93,9 @@ type Server struct {
 
 	mu        sync.Mutex
 	listeners map[net.Listener]struct{}
-	conns     map[uint32]*conn // by process ID
-	sessions  int              // connections past the startup phase
+	all       map[*conn]struct{} // every open connection
+	conns     map[uint32]*conn   // by process ID (registered at startup)
+	sessions  int                // connections past the startup phase
 	nextPID   uint32
 	closing   bool
 	wg        sync.WaitGroup
@@ -110,7 +111,7 @@ func NewServer(cfg Config) *Server {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Server{cfg: cfg, ctx: ctx, cancel: cancel, listeners: map[net.Listener]struct{}{},
-		conns: map[uint32]*conn{}, nextPID: 1000}
+		all: map[*conn]struct{}{}, conns: map[uint32]*conn{}, nextPID: 1000}
 }
 
 func (s *Server) logf(format string, args ...any) {
@@ -154,17 +155,24 @@ func (s *Server) Serve(l net.Listener) error {
 			return err
 		}
 		delay = 0
+		c := newConn(s, nc)
 		s.mu.Lock()
 		if s.closing {
 			s.mu.Unlock()
 			nc.Close()
 			return ErrServerClosed
 		}
+		s.all[c] = struct{}{}
 		s.wg.Add(1)
 		s.mu.Unlock()
 		go func() {
 			defer s.wg.Done()
-			s.serveConn(nc)
+			defer func() {
+				s.mu.Lock()
+				delete(s.all, c)
+				s.mu.Unlock()
+			}()
+			c.serve()
 		}()
 	}
 }
@@ -180,8 +188,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	for l := range s.listeners {
 		l.Close()
 	}
-	conns := make([]*conn, 0, len(s.conns))
-	for _, c := range s.conns {
+	// Every connection, including those still in the startup phase.
+	conns := make([]*conn, 0, len(s.all))
+	for c := range s.all {
 		conns = append(conns, c)
 	}
 	s.mu.Unlock()
@@ -199,7 +208,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		s.mu.Lock()
-		for _, c := range s.conns {
+		for c := range s.all {
 			c.nc.Close()
 		}
 		s.mu.Unlock()

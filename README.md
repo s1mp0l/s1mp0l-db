@@ -2,7 +2,7 @@
 
 A PostgreSQL-inspired relational database written in Go from scratch to learn database internals, with ACID guarantees built in from the start.
 
-**Status:** milestones M0–M5 of the [roadmap](docs/ROADMAP.md) are done: storage, buffer pool, heap tables, a write-ahead log with crash recovery, transactions with MVCC (Read Committed / Repeatable Read, row and table locks, deadlock detection), system catalogs with transactional DDL, and a SQL engine (parser, analyzer, Volcano executor, sessions with PostgreSQL transaction semantics) behind an embedded `psql`-like shell. The network server (PostgreSQL wire protocol) is next (M6). Standard library only, Go 1.24.
+**Status:** milestones M0–M6 of the [roadmap](docs/ROADMAP.md) are done: storage, buffer pool, heap tables, a write-ahead log with crash recovery, transactions with MVCC (Read Committed / Repeatable Read, row and table locks, deadlock detection), system catalogs with transactional DDL, a SQL engine (parser, analyzer, Volcano executor, sessions with PostgreSQL transaction semantics), and a network server speaking the PostgreSQL wire protocol, so `psql`, `pgx` and other PostgreSQL clients can connect. B+tree indexes are next (M7). Standard library only (pgx is used by tests), Go 1.24.
 
 ## What's Already Implemented ✅
 
@@ -32,12 +32,15 @@ All code lives under `internal/` (commands under `cmd/`):
 | M5 | `sql/session` | Sessions: autocommit, `BEGIN`/`COMMIT`/`ROLLBACK`, failed-transaction (25P02) handling, isolation levels, `SET`/`SHOW`, command tags, notices |
 | M5 | `cmd/s1mp0l` | Embedded `psql`-like shell (`\dt`, `\d`, aligned output) |
 | M5 | `test/sqllogic` | sqllogictest-style runner (with multi-session isolation tests) and SQL test files |
+| M6 | `server/pgwire` | PostgreSQL wire protocol v3 server: startup (SSL declined, trust/password/MD5/SCRAM-SHA-256 auth, ParameterStatus, BackendKeyData), simple query with implicit transactions, extended query (Parse/Bind/Describe/Execute with row limits, text and binary formats), SQLSTATE errors and notices, CancelRequest, connection limit, graceful shutdown |
+| M6 | `sql/session` (`extended.go`) | Prepared statements with parameter type inference, `ExecSimple` (multi-statement strings in one implicit transaction), `DEALLOCATE`, `DISCARD` |
+| M6 | `cmd/s1mp0ld` | The database server: TCP and Unix-socket listeners, checkpoint and clean shutdown on SIGINT/SIGTERM |
 
 Durability is tested end to end in `internal/test/crash`: randomized crashes with torn writes (including crashes during recovery) and real `kill -9` of a child process. After recovery every acknowledged change is present and every page passes its checksum. Concurrent bank transfers survive the same crashes with the total balance intact, every acknowledged commit present and no transaction half-applied; random SQL workloads (DDL, DML, committed and rolled-back blocks) recover to exactly their committed state. The isolation tests in `access/table` and the SQL isolation scenarios in `internal/test/sqllogic/testdata/isolation.slt` mirror PostgreSQL's documented behaviour at each level.
 
 ### SQL supported so far
 
-`CREATE TABLE [IF NOT EXISTS]` (`NOT NULL`, `DEFAULT`, `CHECK`, `PRIMARY KEY`/`UNIQUE` recorded but not yet enforced — M7), `DROP TABLE [IF EXISTS]`, `INSERT ... VALUES / SELECT / DEFAULT VALUES`, `UPDATE ... SET ... WHERE`, `DELETE ... WHERE`, `RETURNING`, `SELECT [DISTINCT [ON]] ... FROM` tables, subqueries and `[INNER|LEFT|RIGHT|CROSS] JOIN ... ON` / comma joins `WHERE ... ORDER BY ... LIMIT/OFFSET [FOR UPDATE [NOWAIT|SKIP LOCKED]]`, `VALUES`, `UNION/INTERSECT/EXCEPT [ALL]`, `EXPLAIN`, `BEGIN/START TRANSACTION [ISOLATION LEVEL ...] [READ ONLY]`, `COMMIT/END`, `ROLLBACK/ABORT`, `SET TRANSACTION`, `SET/RESET/SHOW` for a few settings (`transaction_isolation`, `default_transaction_isolation`, `statement_timeout`, ...). The catalogs are queryable (`SELECT relname FROM pg_class`). Aggregates, `GROUP BY` and subquery expressions come with M8.
+`CREATE TABLE [IF NOT EXISTS]` (`NOT NULL`, `DEFAULT`, `CHECK`, `PRIMARY KEY`/`UNIQUE` recorded but not yet enforced — M7), `DROP TABLE [IF EXISTS]`, `INSERT ... VALUES / SELECT / DEFAULT VALUES`, `UPDATE ... SET ... WHERE`, `DELETE ... WHERE`, `RETURNING`, `SELECT [DISTINCT [ON]] ... FROM` tables, subqueries and `[INNER|LEFT|RIGHT|CROSS] JOIN ... ON` / comma joins `WHERE ... ORDER BY ... LIMIT/OFFSET [FOR UPDATE [NOWAIT|SKIP LOCKED]]`, `VALUES`, `UNION/INTERSECT/EXCEPT [ALL]`, `EXPLAIN`, `BEGIN/START TRANSACTION [ISOLATION LEVEL ...] [READ ONLY]`, `COMMIT/END`, `ROLLBACK/ABORT`, `SET TRANSACTION`, `SET/RESET/SHOW` for a few settings (`transaction_isolation`, `default_transaction_isolation`, `statement_timeout`, ...), `DEALLOCATE`, `DISCARD`. The catalogs are queryable (`SELECT relname FROM pg_class`). Aggregates, `GROUP BY` and subquery expressions come with M8.
 
 ## How to Run
 
@@ -49,15 +52,21 @@ go run ./cmd/s1mp0l -D s1mp0l-data
 go run ./cmd/s1mp0l -D s1mp0l-data -c "CREATE TABLE t (id int PRIMARY KEY, note text); INSERT INTO t VALUES (1, 'hi')"
 go run ./cmd/s1mp0l -D s1mp0l-data -f script.sql
 
-# Durability demo (will become the server in M6): inserts rows through SQL
-go run ./cmd/s1mp0ld -D s1mp0l-data -rows 1000
+# The server (PostgreSQL wire protocol); Ctrl-C / SIGTERM shuts it down cleanly
+go run ./cmd/s1mp0ld -D s1mp0l-data -listen 127.0.0.1:5432
+#   optional: -unix /tmp (socket /tmp/.s.PGSQL.5432), -max-connections 100,
+#             -auth scram-sha-256 -users alice:secret,bob:pw (default: trust)
+
+# Connect with psql (the database is called "postgres"; any user name with trust auth)
+psql -h 127.0.0.1 -p 5432 -U alice -d postgres
+# or from Go with pgx: pgx.Connect(ctx, "postgres://alice@127.0.0.1:5432/postgres?sslmode=disable")
 
 # Tests (the race detector needs cgo)
 go test ./...
 go test -race -short ./...
 ```
 
-Example session:
+Example session (embedded shell; the same statements work in `psql` connected to `s1mp0ld`):
 
 ```
 s1mp0l=> CREATE TABLE accounts (id int PRIMARY KEY, owner text NOT NULL, balance float8 DEFAULT 0 CHECK (balance >= 0));
@@ -76,13 +85,13 @@ ERROR:  23514: new row for relation "accounts" violates check constraint "accoun
 DETAIL:  Failing row contains (1, alice, -100).
 ```
 
-Meta-commands: `\dt` (list tables), `\d name` (describe a table), `\?`, `\q`.
+Meta-commands of the embedded shell: `\dt` (list tables), `\d name` (describe a table), `\?`, `\q`. In `psql`, queries, transactions, `\conninfo`, `\bind` (psql 16+) and Ctrl-C cancellation work; `\d`-style commands do not yet (they query catalog views and functions the server does not have).
 
 ## Roadmap 🔄
 
 See **[docs/ROADMAP.md](docs/ROADMAP.md)** for the architecture, key design
-decisions and milestones M0–M10. Next up is M6: the PostgreSQL wire protocol,
-so that `psql` and `pgx` can connect.
+decisions and milestones M0–M10. Next up is M7: B+tree indexes with
+`PRIMARY KEY`/`UNIQUE` enforcement and index scans.
 
 ## What We're Learning
 

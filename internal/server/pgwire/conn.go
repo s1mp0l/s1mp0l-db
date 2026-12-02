@@ -37,21 +37,30 @@ type portal struct {
 	params  []types.Datum
 	formats []int16 // result formats per column; nil: all text
 
+	// blockSeq is the session's BlockSeq at Bind: the portal is gone once
+	// the transaction it was created in ends.
+	blockSeq uint64
+
 	res  *session.Result // nil until executed
 	pos  int             // rows already sent
 	done bool
 }
 
-func (s *Server) serveConn(nc net.Conn) {
-	c := &conn{srv: s, nc: nc, rd: bufio.NewReaderSize(nc, 16<<10)}
-	defer nc.Close()
+// newConn prepares a new connection. The startup phase must not take
+// forever (PostgreSQL's authentication_timeout): its deadline is set
+// here, before Shutdown can see the connection and interrupt it.
+func newConn(s *Server, nc net.Conn) *conn {
 	if tc, ok := nc.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 		_ = tc.SetKeepAlive(true)
 	}
-	// The startup phase must not take forever (PostgreSQL's
-	// authentication_timeout).
 	_ = nc.SetDeadline(time.Now().Add(time.Minute))
+	return &conn{srv: s, nc: nc, rd: bufio.NewReaderSize(nc, 16<<10)}
+}
+
+func (c *conn) serve() {
+	s, nc := c.srv, c.nc
+	defer nc.Close()
 	ok, err := c.startup()
 	if err != nil {
 		c.sendFatal(err)
@@ -714,14 +723,14 @@ func (c *conn) handleBind(body []byte) error {
 		}
 	}
 	if portalName != "" {
-		if _, exists := c.portals[portalName]; exists {
+		if _, err := c.lookupPortal(portalName); err == nil {
 			return errs.New(codeDuplicateCursor, "portal \"%s\" already exists", portalName)
 		}
 	}
 	if c.portals == nil {
 		c.portals = map[string]*portal{}
 	}
-	c.portals[portalName] = &portal{stmt: p, params: params, formats: formats}
+	c.portals[portalName] = &portal{stmt: p, params: params, formats: formats, blockSeq: c.sess.BlockSeq()}
 	c.out.begin('2')
 	c.out.finish()
 	return nil
@@ -737,6 +746,12 @@ func isExitStmt(p *session.Prepared) bool {
 
 func (c *conn) lookupPortal(name string) (*portal, error) {
 	p, ok := c.portals[name]
+	if ok && p.blockSeq != c.sess.BlockSeq() {
+		// The transaction the portal was created in has ended: portals
+		// do not survive their transaction (no WITH HOLD cursors).
+		delete(c.portals, name)
+		ok = false
+	}
 	if !ok {
 		return nil, errs.New(codeInvalidCursorName, "portal \"%s\" does not exist", name)
 	}

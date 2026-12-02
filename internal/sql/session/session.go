@@ -144,9 +144,10 @@ type Session struct {
 	notices []Notice
 
 	// Implicit transactions (see BeginImplicit).
-	implicitMode  bool // statements share one transaction until EndImplicit
-	implicitMulti bool // the implicit block is a multi-statement query string
-	implicitBlk   bool // the current block (block == true) is implicit
+	implicitMode  bool   // statements share one transaction until EndImplicit
+	implicitMulti bool   // the implicit block is a multi-statement query string
+	implicitBlk   bool   // the current block (block == true) is implicit
+	blockSeq      uint64 // incremented when a block ends (BlockSeq)
 
 	// Parameters of the statement being executed (ExecPrepared).
 	stmtParamTypes []types.ID
@@ -488,8 +489,14 @@ func (s *Session) endBlock(commit bool) error {
 	}
 	s.tx, s.block, s.failed, s.queried, s.implicitBlk = nil, false, false, false, false
 	s.blockSettings, s.localSettings = nil, nil
+	s.blockSeq++
 	return err
 }
+
+// BlockSeq returns a number that changes whenever a transaction block
+// (explicit or implicit) ends. The wire protocol uses it to destroy the
+// portals of a transaction when it ends, as PostgreSQL does.
+func (s *Session) BlockSeq() uint64 { return s.blockSeq }
 
 func (s *Session) commit(chain bool) (*Result, error) {
 	if !s.block || s.implicitBlk {

@@ -478,3 +478,74 @@ func TestRawShutdownAndLimits(t *testing.T) {
 	ts.stop()
 	rc.expectFatal("57P01")
 }
+
+func TestRawPortalLifetime(t *testing.T) {
+	ts := startServer(t, pgwire.Config{})
+	rc := ts.rawStartup(t, nil)
+	rc.query("CREATE TABLE pl (a int); INSERT INTO pl VALUES (1), (2), (3)")
+	rc.send(&pgproto3.Parse{Name: "sel", Query: "SELECT a FROM pl ORDER BY a"},
+		&pgproto3.Parse{Name: "commit", Query: "COMMIT"}, &pgproto3.Sync{})
+	rc.expect("11Z", rc.until('Z'))
+
+	// In a transaction block a named portal survives Sync ...
+	rc.query("BEGIN")
+	rc.send(&pgproto3.Bind{DestinationPortal: "p", PreparedStatement: "sel"},
+		&pgproto3.Execute{Portal: "p", MaxRows: 1}, &pgproto3.Sync{})
+	rc.expect("2DsZ", rc.until('Z'))
+	rc.send(&pgproto3.Execute{Portal: "p", MaxRows: 1}, &pgproto3.Sync{})
+	rc.expect("DsZ", rc.until('Z'))
+	// ... and a second portal of the same name is 42P03.
+	rc.send(&pgproto3.Bind{DestinationPortal: "p", PreparedStatement: "sel"}, &pgproto3.Sync{})
+	if e := errorIn(rc.until('Z')); e == nil || e.Code != "42P03" {
+		t.Fatal(e)
+	}
+	rc.query("ROLLBACK")
+	// The block ended: the portal is gone and the name is free again.
+	rc.send(&pgproto3.Execute{Portal: "p"}, &pgproto3.Sync{})
+	if e := errorIn(rc.until('Z')); e == nil || e.Code != "34000" {
+		t.Fatal(e)
+	}
+
+	// A COMMIT executed in the middle of a batch destroys the portals of
+	// the transaction at once, not only at Sync.
+	rc.query("BEGIN")
+	rc.send(&pgproto3.Bind{DestinationPortal: "p", PreparedStatement: "sel"},
+		&pgproto3.Execute{Portal: "p", MaxRows: 1},
+		&pgproto3.Bind{PreparedStatement: "commit"}, &pgproto3.Execute{},
+		&pgproto3.Execute{Portal: "p", MaxRows: 1}, &pgproto3.Sync{})
+	ms := rc.until('Z')
+	rc.expect("2Ds2CEZ", ms)
+	if e := errorIn(ms); e.Code != "34000" || lastStatus(ms) != 'I' {
+		t.Fatalf("%+v", ms)
+	}
+
+	// Outside a block portals end at Sync; the unnamed one is replaced by
+	// the next Bind.
+	rc.send(&pgproto3.Bind{DestinationPortal: "q", PreparedStatement: "sel"}, &pgproto3.Sync{})
+	rc.expect("2Z", rc.until('Z'))
+	rc.send(&pgproto3.Execute{Portal: "q"}, &pgproto3.Sync{})
+	if e := errorIn(rc.until('Z')); e == nil || e.Code != "34000" {
+		t.Fatal(e)
+	}
+	rc.send(&pgproto3.Bind{PreparedStatement: "sel"}, &pgproto3.Bind{PreparedStatement: "sel"},
+		&pgproto3.Execute{}, &pgproto3.Sync{})
+	rc.expect("22DDDCZ", rc.until('Z'))
+}
+
+func TestRawShutdownDuringStartup(t *testing.T) {
+	ts := startServer(t, pgwire.Config{Auth: pgwire.AuthPassword, Users: map[string]string{"u": "pw"}})
+	// One connection sends nothing; another waits in authentication.
+	idle := ts.dial(t)
+	auth := ts.dial(t)
+	auth.send(&pgproto3.StartupMessage{ProtocolVersion: pgproto3.ProtocolVersionNumber, Parameters: map[string]string{"user": "u", "database": "postgres"}})
+	if _, ok := auth.recv().(*pgproto3.AuthenticationCleartextPassword); !ok {
+		t.Fatal("no password request")
+	}
+	start := time.Now()
+	ts.stop()
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("shutdown took %v", d)
+	}
+	auth.expectFatal("57P01")
+	idle.expectFatal("57P01")
+}
