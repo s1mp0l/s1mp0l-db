@@ -1,0 +1,303 @@
+package txn
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"sync/atomic"
+	"time"
+
+	"github.com/s1mp0l/s1mp0l-db/internal/access/heap"
+	"github.com/s1mp0l/s1mp0l-db/internal/access/tuple"
+	"github.com/s1mp0l/s1mp0l-db/internal/lock"
+	"github.com/s1mp0l/s1mp0l-db/internal/txn/clog"
+	"github.com/s1mp0l/s1mp0l-db/internal/wal"
+	"github.com/s1mp0l/s1mp0l-db/internal/xlog"
+)
+
+// IsolationLevel is a transaction isolation level.
+type IsolationLevel int
+
+const (
+	// ReadCommitted takes a new snapshot for every statement.
+	ReadCommitted IsolationLevel = iota
+	// RepeatableRead uses one snapshot, taken at the first statement,
+	// for the whole transaction.
+	RepeatableRead
+	// Serializable currently behaves like RepeatableRead (snapshot
+	// isolation); SSI is milestone M10.
+	Serializable
+)
+
+// String returns the SQL name of the level.
+func (l IsolationLevel) String() string {
+	switch l {
+	case ReadCommitted:
+		return "READ COMMITTED"
+	case RepeatableRead:
+		return "REPEATABLE READ"
+	case Serializable:
+		return "SERIALIZABLE"
+	}
+	return fmt.Sprintf("IsolationLevel(%d)", int(l))
+}
+
+// State is the state of a transaction.
+type State int
+
+const (
+	// Active: in progress.
+	Active State = iota
+	// Committed: Commit succeeded.
+	Committed
+	// Aborted: Abort was called.
+	Aborted
+	// Failed: the commit record may or may not be durable (WAL flush
+	// failure); the transaction stays "running" until restart.
+	Failed
+)
+
+// String returns the state name.
+func (s State) String() string {
+	switch s {
+	case Active:
+		return "active"
+	case Committed:
+		return "committed"
+	case Aborted:
+		return "aborted"
+	case Failed:
+		return "failed"
+	}
+	return fmt.Sprintf("State(%d)", int(s))
+}
+
+// Txn is a transaction. It is used by one session (goroutine) at a time;
+// only XID may be called concurrently (snapshots and visibility checks of
+// other goroutines do).
+type Txn struct {
+	m     *Manager
+	owner lock.Owner
+	iso   IsolationLevel
+
+	xid   atomic.Uint64
+	cid   uint32
+	state State
+
+	snap *Snapshot // transaction snapshot (RepeatableRead, Serializable)
+	xmin uint64    // xmin of the latest snapshot; guarded by m.procMu
+}
+
+// Begin starts a transaction. It writes nothing: an XID is assigned
+// lazily by AssignXID, on the first write.
+func (m *Manager) Begin(iso IsolationLevel) (*Txn, error) {
+	if err := m.Err(); err != nil {
+		return nil, err
+	}
+	if iso < ReadCommitted || iso > Serializable {
+		return nil, fmt.Errorf("txn: invalid isolation level %d", int(iso))
+	}
+	t := &Txn{m: m, owner: lock.Owner(m.nextOwner.Add(1)), iso: iso}
+	m.procMu.Lock()
+	m.active[t] = struct{}{}
+	m.procMu.Unlock()
+	return t, nil
+}
+
+// Owner returns the transaction's lock owner id.
+func (t *Txn) Owner() lock.Owner { return t.owner }
+
+// Isolation returns the isolation level.
+func (t *Txn) Isolation() IsolationLevel { return t.iso }
+
+// State returns the transaction state.
+func (t *Txn) State() State { return t.state }
+
+// XID returns the transaction's XID, or InvalidXID if none was assigned.
+func (t *Txn) XID() uint64 { return t.xid.Load() }
+
+// Manager returns the transaction's manager.
+func (t *Txn) Manager() *Manager { return t.m }
+
+// AssignXID returns the transaction's XID, assigning one first if needed
+// (PostgreSQL's GetCurrentTransactionId): the XID is added to the running
+// set and the transaction takes lock.Exclusive on
+// lock.TransactionTag(xid), which it holds until it ends, so that others
+// can wait for it (WaitForXact). Call it before writing the XID anywhere.
+func (t *Txn) AssignXID() (uint64, error) {
+	if xid := t.XID(); xid != InvalidXID {
+		return xid, nil
+	}
+	if t.state != Active {
+		return 0, ErrNotActive
+	}
+	if err := t.m.Err(); err != nil {
+		return 0, err
+	}
+	xid, err := t.m.assignXID(t)
+	if err != nil {
+		return 0, err
+	}
+	// Cannot block: nobody else knows the XID yet, except waiters that
+	// found it in the running set, and those only take Share after
+	// seeing it in a tuple, which we have not written.
+	if err := t.m.locks.Acquire(context.Background(), t.owner, lock.TransactionTag(xid), lock.Exclusive); err != nil {
+		return xid, fmt.Errorf("txn: lock own xid %d: %w", xid, err)
+	}
+	return xid, nil
+}
+
+// CurCID returns the current command id.
+func (t *Txn) CurCID() uint32 { return t.cid }
+
+// CommandCounterIncrement starts a new command within the transaction:
+// its changes so far become visible to the following commands
+// (snapshots obtained afterwards).
+func (t *Txn) CommandCounterIncrement() error {
+	if t.state != Active {
+		return ErrNotActive
+	}
+	if t.cid == math.MaxUint32-1 {
+		return ErrCIDOverflow
+	}
+	t.cid++
+	return nil
+}
+
+// Snapshot returns the snapshot for a new statement (PostgreSQL's
+// GetTransactionSnapshot): in ReadCommitted a new snapshot on every call,
+// otherwise the transaction snapshot taken on the first call. The returned
+// snapshot is a private copy with CurCID set to the current command id.
+func (t *Txn) Snapshot() (*Snapshot, error) {
+	if t.state != Active {
+		return nil, ErrNotActive
+	}
+	var s *Snapshot
+	if t.iso == ReadCommitted {
+		s = t.m.takeSnapshot(t, true)
+	} else {
+		if t.snap == nil {
+			t.snap = t.m.takeSnapshot(t, true)
+		}
+		c := *t.snap
+		s = &c
+	}
+	s.CurXID = t.XID()
+	s.CurCID = t.cid
+	return s, nil
+}
+
+func (t *Txn) xactRecord(info uint8) *wal.Record {
+	return &wal.Record{RM: xlog.RMXact, Info: info, XID: t.XID(), Data: u64(uint64(time.Now().UnixNano()))}
+}
+
+// end removes t from the running and active sets and releases its locks.
+func (t *Txn) end(s State) {
+	m := t.m
+	m.procMu.Lock()
+	if xid := t.XID(); xid != InvalidXID {
+		delete(m.running, xid)
+	}
+	delete(m.active, t)
+	t.xmin = 0
+	m.procMu.Unlock()
+	t.state = s
+	m.locks.ReleaseAll(t.owner)
+}
+
+// Commit commits the transaction (PostgreSQL's RecordTransactionCommit and
+// CommitTransaction). A transaction without an XID writes nothing.
+// Otherwise:
+//
+//  1. a commit record is inserted, setting the XID's commit-log status
+//     (clog.SetStatus);
+//  2. the WAL is flushed through it (synchronous commit; concurrent
+//     commits share flushes);
+//  3. the XID leaves the running set — only now can anyone treat it as
+//     committed, so a commit observed by another transaction is durable;
+//  4. all locks are released.
+//
+// If inserting the record fails nothing happened; the transaction stays
+// active and should be aborted. If the flush fails, the commit's fate is
+// unknown: the transaction becomes Failed (it stays in the running set),
+// the manager fails (see ErrFailed) and the error is returned.
+func (t *Txn) Commit() error {
+	if t.state != Active {
+		return ErrNotActive
+	}
+	xid := t.XID()
+	if xid == InvalidXID {
+		t.end(Committed)
+		return nil
+	}
+	if err := t.m.Err(); err != nil {
+		return err
+	}
+	end, err := t.m.clog.SetStatus(xid, clog.Committed, t.xactRecord(InfoCommit))
+	if err != nil {
+		return fmt.Errorf("txn: commit of xid %d: %w", xid, err)
+	}
+	if err := t.m.e.Flush(end); err != nil {
+		t.state = Failed
+		return t.m.fail(fmt.Errorf("WAL flush of commit record of xid %d: %w", xid, err))
+	}
+	t.end(Committed)
+	return nil
+}
+
+// Abort aborts the transaction (PostgreSQL's RecordTransactionAbort and
+// AbortTransaction): if it has an XID, an abort record setting the
+// commit-log status is inserted (not flushed: a crash has the same
+// effect), then the transaction leaves the running set and releases its
+// locks. Errors writing the abort record are returned, but the
+// transaction is aborted anyway (a finished transaction without a commit
+// is aborted).
+func (t *Txn) Abort() error {
+	if t.state != Active {
+		return ErrNotActive
+	}
+	var err error
+	if xid := t.XID(); xid != InvalidXID && t.m.Err() == nil {
+		if _, e := t.m.clog.SetStatus(xid, clog.Aborted, t.xactRecord(InfoAbort)); e != nil {
+			err = fmt.Errorf("txn: abort of xid %d: %w", xid, e)
+		}
+	}
+	t.end(Aborted)
+	return err
+}
+
+// ErrConflict is returned by the heap.Check made by UpdateCheck when the
+// tuple cannot be modified now; the UpdateResult tells why.
+var ErrConflict = errors.New("txn: tuple concurrently modified")
+
+// UpdateCheck returns a heap.Check (for heap.Relation.UpdateChecked and
+// SetXmaxChecked) that runs SatisfiesUpdate for the transaction's XID and
+// current command id, stores the outcome in *res and fails with
+// ErrConflict unless it is TMOk. The XID must have been assigned. Typical
+// use (PostgreSQL's heap_update/heap_delete):
+//
+//	err := rel.UpdateChecked(tid, newTup, xid, t.CurCID(), t.UpdateCheck(&res))
+//	if errors.Is(err, txn.ErrConflict) {
+//		switch res.Result {
+//		case txn.TMBeingModified: // m.WaitForXact(ctx, t, res.Xmax), then retry
+//		case txn.TMUpdated, txn.TMDeleted: // RC: re-check the newer version; RR: serialization failure
+//		case txn.TMSelfModified, txn.TMInvisible: // skip the row
+//		}
+//	}
+//
+// The returned hint bits are not applied (the check runs under the
+// exclusive lock but must not modify the tuple).
+func (t *Txn) UpdateCheck(res *UpdateResult) heap.Check {
+	return func(_ tuple.TID, tup tuple.Tuple) error {
+		r, err := SatisfiesUpdate(HeaderOf(tup), t.XID(), t.cid, t.m)
+		if err != nil {
+			return err
+		}
+		*res = r
+		if r.Result != TMOk {
+			return ErrConflict
+		}
+		return nil
+	}
+}
