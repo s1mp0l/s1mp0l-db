@@ -557,11 +557,9 @@ func TestStaleFSM(t *testing.T) {
 func TestFSMSpread(t *testing.T) {
 	e := setup(t, 32)
 	payload := strings.Repeat("q", 1000)
-	var tids []tuple.TID
 	for i := 0; i < 70; i++ {
-		tid, err := e.r.Insert(row(int64(i), payload), 1, 0)
+		_, err := e.r.Insert(row(int64(i), payload), 1, 0)
 		must(t, err)
-		tids = append(tids, tid)
 	}
 	nb, _ := e.r.NBlocks()
 	// Free one tuple on each of the first 8 blocks.
