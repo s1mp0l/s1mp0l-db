@@ -106,12 +106,24 @@ func (b *Buffer) MarkDirty() {
 // share-lock holders and concurrent writes may read the page meanwhile,
 // such changes must be made with atomic operations or be otherwise
 // race-free in Go's memory model, and must never change the page LSN.
-func (b *Buffer) MarkDirtyHint() {
+//
+// If the pool has an Options.HintWAL hook (torn-page protection for
+// hint-only changes, PostgreSQL's wal_log_hints), MarkDirtyHint delegates
+// to it; the hook may WAL-log a full-page image (changing the page LSN,
+// which requires the exclusive lock) or decline to mark the buffer dirty.
+// An error from the hook is returned and the buffer is not marked dirty;
+// the hint change then stays in memory only and may be lost, which is
+// harmless.
+func (b *Buffer) MarkDirtyHint() error {
 	b.checkPinned()
 	if b.mode == 0 {
 		panic("buffer: MarkDirtyHint without content lock")
 	}
+	if h := b.pool.hintWAL; h != nil {
+		return h(b, b.markDirty)
+	}
 	b.markDirty()
+	return nil
 }
 
 func (b *Buffer) markDirty() {

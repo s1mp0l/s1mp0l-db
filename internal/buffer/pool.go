@@ -122,6 +122,18 @@ type Options struct {
 	// and stays dirty. It is called with the page's content lock held in
 	// share mode, so it must not acquire buffer content locks.
 	WALFlush func(upTo page.LSN) error
+
+	// HintWAL, if non-nil, is called by Buffer.MarkDirtyHint in place of
+	// marking the buffer dirty, with the buffer (pinned and content-locked
+	// by the caller) and a function that marks it dirty. It exists so that
+	// the WAL layer can protect hint-only page changes against torn writes:
+	// if the page has not been WAL-logged since the latest checkpoint's
+	// redo pointer, the hook logs a full-page image and stamps the page
+	// LSN before calling markDirty, atomically with respect to the redo
+	// pointer moving (see xlog). The hook may also return without calling
+	// markDirty (the hint is then kept in memory only). It must not take
+	// buffer content locks.
+	HintWAL func(b *Buffer, markDirty func()) error
 }
 
 // Stats holds cumulative buffer pool counters.
@@ -181,6 +193,7 @@ type relFork struct {
 type Pool struct {
 	sm       *smgr.Manager
 	walFlush func(page.LSN) error
+	hintWAL  func(*Buffer, func()) error
 	descs    []desc
 	parts    [numPartitions]partition
 
@@ -205,6 +218,7 @@ func New(sm *smgr.Manager, nbuffers int, opts Options) *Pool {
 	p := &Pool{
 		sm:       sm,
 		walFlush: opts.WALFlush,
+		hintWAL:  opts.HintWAL,
 		descs:    make([]desc, nbuffers),
 		free:     make([]int32, nbuffers),
 		extLocks: map[relFork]*sync.Mutex{},
@@ -272,20 +286,24 @@ func (p *Pool) ReadBuffer(rel smgr.RelFileID, fork smgr.Fork, blk page.BlockNumb
 	if mode == ReadZeroAndLock {
 		unlock := p.lockExtension(relFork{rel, fork})
 		defer unlock()
-		n, err := p.sm.NBlocks(rel, fork)
-		if err != nil {
-			return nil, fmt.Errorf("buffer: %w", err)
-		}
-		if blk >= n {
-			if err := p.sm.Extend(rel, fork, blk, zeroPage[:]); err != nil {
-				return nil, fmt.Errorf("buffer: %w", err)
-			}
-		}
 		d, err := p.getBuffer(tag)
 		if err != nil {
 			return nil, err
 		}
-		p.zeroAndLock(d)
+		extend := func() error {
+			n, err := p.sm.NBlocks(rel, fork)
+			if err == nil && blk >= n {
+				err = p.sm.Extend(rel, fork, blk, zeroPage[:])
+			}
+			if err != nil {
+				return fmt.Errorf("buffer: %w", err)
+			}
+			return nil
+		}
+		if err := p.zeroAndLock(d, extend, true); err != nil {
+			p.unpin(d)
+			return nil, err
+		}
 		return &Buffer{pool: p, d: d, mode: LockExclusive}, nil
 	}
 
@@ -307,6 +325,14 @@ var zeroPage [page.Size]byte
 // distinct blocks. The new page is written to disk (as zeros) by
 // smgr.Extend before ExtendRel returns, but the buffer is not dirty; the
 // caller initializes the page and calls MarkDirty.
+//
+// The buffer of the new block is mapped, marked I/O-in-progress and
+// exclusively locked before smgr.Extend makes the block visible. A
+// concurrent ReadBuffer of the block (for example by a caller that saw the
+// new size through smgr.NBlocks) therefore finds the mapping, waits for
+// ExtendRel to finish and then blocks on the content lock: it can never
+// cache the block independently, and ExtendRel never wipes a page that
+// someone else has already modified.
 func (p *Pool) ExtendRel(rel smgr.RelFileID, fork smgr.Fork) (*Buffer, error) {
 	unlock := p.lockExtension(relFork{rel, fork})
 	defer unlock()
@@ -317,14 +343,20 @@ func (p *Pool) ExtendRel(rel smgr.RelFileID, fork smgr.Fork) (*Buffer, error) {
 	if n == page.InvalidBlockNumber {
 		return nil, fmt.Errorf("buffer: extend rel %d fork %s: relation too large", rel, fork)
 	}
-	if err := p.sm.Extend(rel, fork, n, zeroPage[:]); err != nil {
-		return nil, fmt.Errorf("buffer: extend: %w", err)
-	}
 	d, err := p.getBuffer(Tag{rel, fork, n})
 	if err != nil {
 		return nil, err
 	}
-	p.zeroAndLock(d)
+	extend := func() error {
+		if err := p.sm.Extend(rel, fork, n, zeroPage[:]); err != nil {
+			return fmt.Errorf("buffer: extend: %w", err)
+		}
+		return nil
+	}
+	if err := p.zeroAndLock(d, extend, false); err != nil {
+		p.unpin(d)
+		return nil, err
+	}
 	return &Buffer{pool: p, d: d, mode: LockExclusive}, nil
 }
 
@@ -340,21 +372,33 @@ func (p *Pool) lockExtension(rf relFork) func() {
 	return m.Unlock
 }
 
-// zeroAndLock locks pinned buffer d exclusively and zeroes its page,
-// marking it valid if it was not.
-func (p *Pool) zeroAndLock(d *desc) {
+// zeroAndLock locks pinned buffer d exclusively and zeroes its page. The
+// caller holds the fork's extension lock.
+//
+// If d is not valid, it is marked I/O-in-progress (so that concurrent
+// pinners wait), exclusively locked and zeroed, and then extend is called
+// to make the block exist on disk; only then does the buffer become valid,
+// with the content lock still held, so whoever pins it meanwhile blocks on
+// the content lock until the caller is done. If extend fails, the buffer
+// stays invalid, nothing is locked and the error is returned.
+//
+// If d is already valid (a cached existing page) it is locked and zeroed if
+// allowValid is set; otherwise an error is returned (a valid buffer for a
+// block that is being added means the pool and the file disagree).
+func (p *Pool) zeroAndLock(d *desc, extend func() error, allowValid bool) error {
 	d.mu.Lock()
-	for {
-		if d.valid {
-			d.mu.Unlock()
-			d.content.Lock()
-			clear(d.data)
-			return
-		}
-		if !d.ioInProgress {
-			break
-		}
+	for d.ioInProgress {
 		d.wait()
+	}
+	if d.valid {
+		tag := d.tag
+		d.mu.Unlock()
+		if !allowValid {
+			return fmt.Errorf("buffer: extend: %s is already cached", tag)
+		}
+		d.content.Lock()
+		clear(d.data)
+		return nil
 	}
 	d.ioInProgress = true
 	d.mu.Unlock()
@@ -362,11 +406,16 @@ func (p *Pool) zeroAndLock(d *desc) {
 	// validity before returning it.
 	d.content.Lock()
 	clear(d.data)
+	err := extend()
 	d.mu.Lock()
-	d.valid = true
+	d.valid = err == nil
 	d.ioInProgress = false
 	d.wake()
 	d.mu.Unlock()
+	if err != nil {
+		d.content.Unlock()
+	}
+	return err
 }
 
 // readIn makes pinned buffer d valid, reading it from disk if needed. If

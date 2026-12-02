@@ -78,7 +78,7 @@ type Options struct {
 	// NBuffers is the buffer pool size (DefaultNBuffers if zero).
 	NBuffers int
 	// Registry supplies the resource managers for recovery. Nil means a
-	// registry with only the built-in RMXLog; any other record then makes
+	// registry with only the built-in RMXLog and RMSmgr; any other record makes
 	// recovery fail.
 	Registry *Registry
 	// SystemID is the system identifier of a new cluster (random if
@@ -118,6 +118,8 @@ type Engine struct {
 	idMu   sync.Mutex
 	ids    IDSource
 	maxXID atomic.Uint64 // largest XID of an inserted record
+
+	hintFPIs atomic.Uint64 // FPI records written for hint-bit changes
 
 	recXID    uint64 // recovered next XID
 	recOID    uint32 // recovered next OID
@@ -331,7 +333,7 @@ func (e *Engine) startup(ctl *control.Data, opts Options) error {
 	if e.sm, err = smgr.New(e.fs, filepath.Join(e.dir, BaseDir), opts.Smgr); err != nil {
 		return fmt.Errorf("xlog: %w", err)
 	}
-	e.pool = buffer.New(e.sm, opts.NBuffers, buffer.Options{WALFlush: e.log.Flush})
+	e.pool = buffer.New(e.sm, opts.NBuffers, buffer.Options{WALFlush: e.log.Flush, HintWAL: e.logHint})
 	e.ctl = *ctl
 	e.recXID, e.recOID = ckpt.NextXID, ckpt.NextOID
 	logEnd := e.log.InsertLSN()
@@ -579,3 +581,8 @@ func (e *Engine) closeFiles() error {
 	}
 	return errors.Join(errs...)
 }
+
+// HintFPIs returns the number of full-page-image records written to
+// protect hint-bit-only page changes against torn writes (see
+// buffer.Options.HintWAL).
+func (e *Engine) HintFPIs() uint64 { return e.hintFPIs.Load() }

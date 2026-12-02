@@ -252,10 +252,10 @@ func TestHandleAssertions(t *testing.T) {
 	}
 	b := read(t, p, 0, ReadNormal)
 	mustPanic("MarkDirty unlocked", b.MarkDirty)
-	mustPanic("MarkDirtyHint unlocked", b.MarkDirtyHint)
+	mustPanic("MarkDirtyHint unlocked", func() { _ = b.MarkDirtyHint() })
 	b.Lock(LockShared)
 	mustPanic("MarkDirty shared", b.MarkDirty)
-	b.MarkDirtyHint()
+	must(t, b.MarkDirtyHint())
 	mustPanic("Release locked", b.Release)
 	mustPanic("double lock", func() { b.Lock(LockShared) })
 	b.Unlock()
@@ -563,7 +563,7 @@ func TestRedirtyDuringFlush(t *testing.T) {
 	// under a share lock.
 	b := read(t, p, 0, ReadNormal)
 	b.Lock(LockShared)
-	b.MarkDirtyHint()
+	must(t, b.MarkDirtyHint())
 	b.Unlock()
 	close(resume)
 	must(t, <-done)
@@ -623,6 +623,123 @@ func TestExtendConcurrent(t *testing.T) {
 	sm2 := newSmgr(t, fsys.Crash(vfs.CrashOptions{Seed: 2}))
 	for blk := page.BlockNumber(0); blk < n; blk++ {
 		checkDisk(t, sm2, blk, uint64(blk)*3)
+	}
+}
+
+// TestExtendVsConcurrentReader is the regression test for a race in
+// ExtendRel: it used to make the new block visible (smgr.Extend) before
+// mapping and locking its buffer, and then zeroed the buffer even if it was
+// valid. A reader that found the block through NBlocks could cache it,
+// initialize it and modify it, and ExtendRel then wiped the change. Now a
+// reader must always find the page initialized by its extender, and no
+// increment may be lost.
+func TestExtendVsConcurrentReader(t *testing.T) {
+	const extenders, readers = 2, 4
+	per := 300
+	if testing.Short() {
+		per = 100
+	}
+	_, sm, p := setup(t, 64, 0, Options{})
+	var incs atomic.Uint64
+	var done atomic.Bool
+	var wg, rwg sync.WaitGroup
+	for r := 0; r < readers; r++ {
+		rwg.Add(1)
+		go func() {
+			defer rwg.Done()
+			for !done.Load() {
+				n, err := sm.NBlocks(rel, smgr.MainFork)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if n == 0 {
+					continue
+				}
+				b, err := p.ReadBuffer(rel, smgr.MainFork, n-1, ReadNormal)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				b.Lock(LockExclusive)
+				if b.Page().IsNew() {
+					t.Errorf("blk %d: reader saw the page before its extender initialized it", n-1)
+					b.UnlockRelease()
+					return
+				}
+				_, c := counter(b.Page())
+				setCounter(b.Page(), c+1)
+				b.MarkDirty()
+				b.UnlockRelease()
+				incs.Add(1)
+			}
+		}()
+	}
+	for w := 0; w < extenders; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < per; i++ {
+				b, err := p.ExtendRel(rel, smgr.MainFork)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if !b.Page().IsNew() {
+					t.Errorf("blk %d: extended page not new", b.Block())
+				}
+				initCounterPage(b.Page(), b.Block())
+				b.MarkDirty()
+				b.UnlockRelease()
+			}
+		}()
+	}
+	wg.Wait()
+	done.Store(true)
+	rwg.Wait()
+	n, err := sm.NBlocks(rel, smgr.MainFork)
+	must(t, err)
+	if n != page.BlockNumber(extenders*per) {
+		t.Fatalf("nblocks %d, want %d", n, extenders*per)
+	}
+	var sum uint64
+	for blk := page.BlockNumber(0); blk < n; blk++ {
+		b := read(t, p, blk, ReadNormal)
+		b.Lock(LockShared)
+		gotBlk, c := counter(b.Page())
+		b.UnlockRelease()
+		if gotBlk != blk {
+			t.Fatalf("blk %d holds block number %d", blk, gotBlk)
+		}
+		sum += c
+	}
+	if sum != incs.Load() {
+		t.Fatalf("counters sum to %d, but %d increments were made", sum, incs.Load())
+	}
+}
+
+// TestExtendFailureLeavesBufferInvalid checks that a failed smgr extension
+// does not leave a valid (or locked) buffer for the missing block.
+func TestExtendFailureLeavesBufferInvalid(t *testing.T) {
+	fsys, sm, p := setup(t, 4, 1, Options{})
+	fsys.SetFaultHook(vfs.FailAfter(0, vfs.OpWrite))
+	if _, err := p.ExtendRel(rel, smgr.MainFork); err == nil {
+		t.Fatal("ExtendRel succeeded despite write failure")
+	}
+	fsys.SetFaultHook(nil)
+	if _, err := p.ReadBuffer(rel, smgr.MainFork, 1, ReadNormal); !errors.Is(err, smgr.ErrBlockOutOfRange) {
+		t.Fatalf("read of unextended block: %v, want ErrBlockOutOfRange", err)
+	}
+	b, err := p.ExtendRel(rel, smgr.MainFork)
+	must(t, err)
+	if b.Block() != 1 || !b.Page().IsNew() {
+		t.Fatalf("retry got blk %d", b.Block())
+	}
+	b.UnlockRelease()
+	n, err := sm.NBlocks(rel, smgr.MainFork)
+	must(t, err)
+	if n != 2 {
+		t.Fatalf("nblocks %d, want 2", n)
 	}
 }
 
@@ -855,4 +972,42 @@ func BenchmarkReadBufferHitParallel(b *testing.B) {
 			buf.UnlockRelease()
 		}
 	})
+}
+
+func TestHintWALHook(t *testing.T) {
+	var calls int
+	skip := false
+	hookErr := errors.New("hook failed")
+	var fail bool
+	_, _, p := setup(t, 4, 1, Options{HintWAL: func(b *Buffer, markDirty func()) error {
+		calls++
+		if b.LockMode() == 0 {
+			t.Error("hook called without content lock")
+		}
+		if fail {
+			return hookErr
+		}
+		if !skip {
+			markDirty()
+		}
+		return nil
+	}})
+	b := read(t, p, 0, ReadNormal)
+	defer b.Release()
+	b.Lock(LockShared)
+	defer b.Unlock()
+	skip = true
+	must(t, b.MarkDirtyHint())
+	if calls != 1 || b.IsDirty() {
+		t.Fatalf("calls %d, dirty %v: hook declined but buffer dirtied", calls, b.IsDirty())
+	}
+	fail = true
+	if err := b.MarkDirtyHint(); !errors.Is(err, hookErr) || b.IsDirty() {
+		t.Fatalf("hook error: %v, dirty %v", err, b.IsDirty())
+	}
+	fail, skip = false, false
+	must(t, b.MarkDirtyHint())
+	if calls != 3 || !b.IsDirty() {
+		t.Fatalf("calls %d, dirty %v", calls, b.IsDirty())
+	}
 }

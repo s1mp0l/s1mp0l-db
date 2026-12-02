@@ -43,6 +43,31 @@
 // a later redo pointer; without this a record could land after R without
 // the image R requires.
 //
+// Two refinements complete the argument:
+//
+//   - Page initialization (WillInit / InitBufferForRedo, PostgreSQL's
+//     REGBUF_WILL_INIT): a record that rebuilds a page from scratch (e.g.
+//     the first insert into a new heap page) needs no image. Redo zeroes
+//     the page without reading it — creating or extending the file as
+//     needed — and re-applies it and every later change, all of which are
+//     in the log, so whatever was torn on disk is irrelevant.
+//
+//   - Hint bits (PostgreSQL's wal_log_hints): a page dirtied only by
+//     buffer.Buffer.MarkDirtyHint gets no record of its own, so without
+//     help a torn write of it after a checkpoint could never be repaired.
+//     The engine installs buffer.Options.HintWAL: the first hint change of
+//     a page whose LSN is at or below the redo pointer logs an InfoFPI
+//     record of the page and stamps the page with its LSN. The check and
+//     the dirtying happen under the insert lock (shared), so a checkpoint
+//     either moved the redo pointer before (and the image is taken) or
+//     sees the page dirty in its FlushAll (and makes it durable).
+//
+// # Relation files
+//
+// CreateRelFork creates a relation fork and logs an RMSmgr InfoSmgrCreate
+// record (PostgreSQL's XLOG_SMGR_CREATE); its redo creates the fork if it
+// is missing. RMXLog and RMSmgr are built into every Registry.
+//
 // # Redo
 //
 // A resource manager's Redo uses RedoContext.ReadBufferForRedo for each

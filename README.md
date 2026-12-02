@@ -1,58 +1,50 @@
 # S1MP0L Database
 
-A small database engine written in Go from scratch to learn database internals. Currently it implements the bottom layer (fixed-size 4 KB pages and a disk manager); the rest of the stack is planned in the roadmap below.
+A PostgreSQL-inspired relational database written in Go from scratch to learn database internals, with ACID guarantees built in from the start.
 
-**Status:** early-stage learning project: storage layer only, no tests yet, standard library only, Go 1.24.
+**Status:** milestones M0–M3 of the [roadmap](docs/ROADMAP.md) are done: storage, buffer pool, heap tables and a write-ahead log with crash recovery. There is no SQL, transaction manager or network server yet. Standard library only, Go 1.24.
 
 ## What's Already Implemented ✅
 
-### 1. Storage Engine Basics
-- **Page Structure** - fixed-size data pages (4KB)
-- **Disk Manager** - database file management on disk
-- **Basic Operations**: create, read, write pages
+All code lives under `internal/`:
 
-```bash
-go run main.go  # runs a page write/read round-trip demo
-```
+| Milestone | Package | What it does |
+|---|---|---|
+| M0 | `storage/vfs` | File system interface: real OS files, and an in-memory FS that simulates crashes (lost unsynced writes, torn writes) and I/O faults |
+| M0 | `storage/page` | 8 KB slotted pages in PostgreSQL's layout: header with LSN and CRC32C checksum, line pointers, tuples from the end |
+| M1 | `storage/smgr` | Storage manager: one file per relation fork (main, FSM), 1 GB segments, extend/read/write/truncate, fsync tracking |
+| M1 | `buffer` | Shared buffer pool: clock-sweep eviction, pins, content locks, WAL-before-data rule, hint-bit torn-page hook |
+| M2 | `types` | `bool, int4, int8, float8, text, varchar, timestamp` with PostgreSQL text I/O |
+| M2 | `access/tuple` | Heap tuple format with MVCC header (`xmin, xmax, cid, ctid, infomask`) and NULL bitmap |
+| M2 | `access/heap`, `access/fsm` | Heap tables: insert, fetch by TID, update (ctid chains), delete/lock (xmax), sequential scan, free space map |
+| M3 | `wal` | Write-ahead log storage: CRC-protected records, segments, group commit, torn-tail detection |
+| M3 | `xlog` | Control file, WAL insertion with full-page images, checkpoints, crash recovery (redo), resource managers |
+| M3 | `access/heap` (`wal.go`) | Heap changes WAL-logged and replayed; relation creation logged |
 
-## Why These Components Are Important?
-
-### 🗃️ **Pages**
-- Databases store data in **pages** - fixed-size blocks
-- This allows efficient memory and disk operation management
-- Operating systems also work with pages, which improves performance
-
-### 💾 **Disk Manager**
-- Manages physical data storage in files
-- Provides abstraction over file operations
-- Ensures data persistence
-
-## Roadmap 🔄
-
-The project is being redesigned as a PostgreSQL-inspired relational database
-with ACID guarantees built in from the start (MVCC, redo-only WAL, crash
-recovery, PostgreSQL wire protocol). See **[docs/ROADMAP.md](docs/ROADMAP.md)**
-for the architecture, key design decisions and milestones M0–M10.
+Durability is tested end to end in `internal/test/crash`: randomized crashes with torn writes (including crashes during recovery) and real `kill -9` of a child process. After recovery every acknowledged change is present and every page passes its checksum.
 
 ## How to Run
 
 ```bash
-# Install Go (if not installed)
 # requires Go 1.24+ (https://go.dev/dl/)
 
-# Run the database
-go run main.go
+# Demo: opens (or recovers) a database in ./s1mp0l-data, creates a table on
+# first use, inserts rows durably, prints the row count and shuts down.
+go run ./cmd/s1mp0ld -D s1mp0l-data -rows 1000
 
-# After running, s1mp0l.db file will be created
-ls -la *.db
+# Tests (the race detector needs cgo)
+go test ./...
+go test -race -short ./...
 ```
+
+## Roadmap 🔄
+
+See **[docs/ROADMAP.md](docs/ROADMAP.md)** for the architecture, key design
+decisions and milestones M0–M10. Next up is M4: transactions and MVCC.
 
 ## What We're Learning
 
-- **Go Programming**: interfaces, structures, memory management
-- **Algorithms & Data Structures**: B+ trees, hash tables, LRU cache
-- **System Programming**: file operations, memory management, concurrency
-- **Database Theory**: ACID, indexing, query optimization
-
----
-*Each component will be added step by step with detailed explanations!* 
+- **Go Programming**: interfaces, concurrency, memory model, testing
+- **Database Internals**: pages, buffer pools, write-ahead logging, crash recovery, MVCC
+- **System Programming**: file I/O, fsync semantics, torn writes, fault injection
+- **Database Theory**: ACID, isolation levels, indexing, query optimization

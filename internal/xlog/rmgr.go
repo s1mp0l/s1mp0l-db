@@ -14,7 +14,7 @@ import (
 //
 //	0        RMXLog   checkpoints and standalone full-page images (built in)
 //	1        RMXact   transaction commit/abort
-//	2        RMSmgr   relation file create/truncate/drop
+//	2        RMSmgr   relation file create/truncate/drop (built in)
 //	3        RMClog   commit log pages
 //	4        RMHeap   heap tuples
 //	5        RMBtree  B+tree indexes
@@ -51,16 +51,17 @@ type Registry struct {
 	rms [256]ResourceManager
 }
 
-// NewRegistry returns a registry containing only the built-in RMXLog
-// resource manager.
+// NewRegistry returns a registry containing only the built-in resource
+// managers RMXLog and RMSmgr.
 func NewRegistry() *Registry {
 	r := &Registry{}
 	r.rms[RMXLog] = xlogRM{}
+	r.rms[RMSmgr] = smgrRM{}
 	return r
 }
 
-// Register installs rm for id. It fails if id is RMXLog (built in) or
-// already registered.
+// Register installs rm for id. It fails if id is already registered
+// (including the built-in RMXLog and RMSmgr).
 func (r *Registry) Register(id uint8, rm ResourceManager) error {
 	if rm == nil {
 		return fmt.Errorf("xlog: register rmgr %d: nil resource manager", id)

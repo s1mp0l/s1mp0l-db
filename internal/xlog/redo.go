@@ -150,6 +150,33 @@ func (rc *RedoContext) ReadBufferForRedo(rec *wal.Record, block int) (*buffer.Bu
 	return buf, BlockNeedsRedo, nil
 }
 
+// InitBufferForRedo prepares block reference rec.Blocks[block] of a record
+// that completely re-initializes the page (one inserted with WillInit for
+// that block; PostgreSQL's XLogInitBufferForRedo): the page is not read but
+// zeroed, creating the relation fork and extending it with zero pages as
+// needed, and BlockNeedsRedo is returned. The resource manager rebuilds
+// the page from the record and calls FinishRedo. If the reference
+// nevertheless carries an image it is restored (BlockRestored), as by
+// ReadBufferForRedo.
+//
+// Because the page's previous contents are ignored, a torn or missing
+// on-disk page is harmless, and repeating the replay (crash during
+// recovery) re-creates the page and re-applies every later change again.
+func (rc *RedoContext) InitBufferForRedo(rec *wal.Record, block int) (*buffer.Buffer, RedoAction, error) {
+	if block < 0 || block >= len(rec.Blocks) {
+		return nil, 0, fmt.Errorf("xlog: redo at %d: no block reference %d", rc.start, block)
+	}
+	ref := &rec.Blocks[block]
+	if len(ref.Image) > 0 {
+		return rc.ReadBufferForRedo(rec, block)
+	}
+	buf, err := rc.zeroAndLock(ref.Rel, ref.Fork, ref.Block)
+	if err != nil {
+		return nil, 0, err
+	}
+	return buf, BlockNeedsRedo, nil
+}
+
 // zeroAndLock returns the zeroed, exclusively locked buffer of a block,
 // creating the fork and extending it as needed.
 func (rc *RedoContext) zeroAndLock(rel smgr.RelFileID, fork smgr.Fork, blk page.BlockNumber) (*buffer.Buffer, error) {

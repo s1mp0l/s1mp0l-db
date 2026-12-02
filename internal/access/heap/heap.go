@@ -16,10 +16,11 @@
 //     (apply.go) called with the buffer exclusively locked. The public
 //     operation chooses its arguments (notably the line pointer offset of
 //     a new tuple), applies, marks the buffer dirty and then, still under
-//     the lock, passes a LogRecord to Relation.Logger (nil for now) and
-//     stamps the returned LSN on every modified page. Redo replays a
-//     LogRecord through the same apply functions. Search for "WAL: log
-//     here" for the hook points.
+//     the lock, passes a LogRecord to Relation.Logger and stamps the
+//     returned LSN on every modified page. Redo replays a LogRecord
+//     through the same apply functions. Search for "WAL: log here" for the
+//     hook points. wal.go provides the WAL-backed Logger (WALLogger), the
+//     RMHeap resource manager (RegisterRM) and CreateLogged/OpenLogged.
 //
 // # Pages
 //
@@ -51,8 +52,12 @@
 // # Hint bits
 //
 // SetHintBits sets MVCC hint bits under an EXCLUSIVE buffer lock (taking it
-// if the caller holds no lock) and marks the buffer with MarkDirtyHint. A
-// share lock is not enough in this implementation: the buffer pool copies
+// if the caller holds no lock) and marks the buffer with MarkDirtyHint. On
+// an xlog.Engine's pool, MarkDirtyHint WAL-logs a full-page image on the
+// first hint change of a page after a checkpoint (torn-page protection,
+// like PostgreSQL with wal_log_hints); the exclusive lock lets it stamp
+// the page LSN. A share lock is not enough in this implementation: the
+// buffer pool copies
 // pages with plain memory reads while holding a share lock, and readers
 // copy tuples under share locks; Go has no 16-bit atomics and mixing atomic
 // writes with plain reads is still a data race in Go's memory model, so
@@ -63,7 +68,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"sync"
 	"sync/atomic"
 
 	"github.com/s1mp0l/s1mp0l-db/internal/access/fsm"
@@ -137,11 +141,9 @@ type Relation struct {
 	// target is the block inserts try first (InvalidBlockNumber: none).
 	target atomic.Uint32
 
-	// ext is shared by all Relation handles of (pool, rel); see extLock.
-	ext *sync.RWMutex
-
 	// Logger, if non-nil, is called for every page modification. Set it
-	// before the relation is used concurrently. nil until M3 (WAL).
+	// before the relation is used concurrently. OpenLogged and
+	// CreateLogged set it to a WALLogger (see wal.go).
 	Logger Logger
 }
 
@@ -167,36 +169,9 @@ func Open(sm *smgr.Manager, pool *buffer.Pool, rel smgr.RelFileID, desc *tuple.D
 	} else if !ok {
 		return nil, fmt.Errorf("heap: open rel %d: %w", rel, fs.ErrNotExist)
 	}
-	r := &Relation{sm: sm, pool: pool, rel: rel, desc: desc, fsm: fsm.Open(sm, pool, rel), ext: extLock(pool, rel)}
+	r := &Relation{sm: sm, pool: pool, rel: rel, desc: desc, fsm: fsm.Open(sm, pool, rel)}
 	r.target.Store(uint32(page.InvalidBlockNumber))
 	return r, nil
-}
-
-// extLocks maps extKey to *sync.RWMutex.
-var extLocks sync.Map
-
-type extKey struct {
-	pool *buffer.Pool
-	rel  smgr.RelFileID
-}
-
-// extLock returns the extension guard of rel in pool.
-//
-// buffer.Pool.ExtendRel makes the new block visible (smgr.Extend) before
-// it maps and locks the block's buffer, and then zeroes that buffer even if
-// it is already valid. A concurrent ReadBuffer of the new block in that
-// window would cache it, and a writer that found it through NBlocks could
-// initialize it and insert a tuple which ExtendRel then wipes out. The
-// heap therefore performs ExtendRel under the guard's write lock and every
-// ReadBuffer of a block that may be in the middle of extension (insertion
-// candidates from the target hint, NBlocks or the FSM) under its read
-// lock. Readers that only read (scans, Fetch) need no guard: they at worst
-// see the new page as all-zero, which is treated as empty. The guard can
-// be removed once ExtendRel locks the buffer before the block becomes
-// visible.
-func extLock(pool *buffer.Pool, rel smgr.RelFileID) *sync.RWMutex {
-	m, _ := extLocks.LoadOrStore(extKey{pool, rel}, new(sync.RWMutex))
-	return m.(*sync.RWMutex)
 }
 
 // RelFileID returns the relation's file id.
@@ -377,9 +352,7 @@ func (r *Relation) getBufferForTuple(need int, other *buffer.Buffer) (*buffer.Bu
 		if err != nil || buf != nil {
 			return buf, err
 		}
-		r.ext.Lock()
 		nb, err := r.pool.ExtendRel(r.rel, smgr.MainFork)
-		r.ext.Unlock()
 		if err != nil {
 			return nil, fmt.Errorf("heap: %w", err)
 		}
@@ -408,9 +381,7 @@ func (r *Relation) getBufferForTuple(need int, other *buffer.Buffer) (*buffer.Bu
 func (r *Relation) findExistingBuffer(need int, other *buffer.Buffer) (*buffer.Buffer, error) {
 	blk := page.BlockNumber(r.target.Load())
 	if blk == page.InvalidBlockNumber {
-		r.ext.RLock()
 		n, err := r.NBlocks()
-		r.ext.RUnlock()
 		if err != nil {
 			return nil, err
 		}
@@ -434,9 +405,7 @@ func (r *Relation) findExistingBuffer(need int, other *buffer.Buffer) (*buffer.B
 			}
 			blk = b
 		}
-		r.ext.RLock()
 		buf, err := r.readBuffer(blk)
-		r.ext.RUnlock()
 		if errors.Is(err, smgr.ErrBlockOutOfRange) {
 			// Stale FSM entry beyond the end of the relation.
 			_ = r.fsm.Record(blk, 0)
@@ -666,9 +635,9 @@ func (r *Relation) update(oldTID tuple.TID, newTup tuple.Tuple, owned bool, xid 
 // SetHintBits ORs MVCC hint bits (a subset of InfomaskXminCommitted,
 // InfomaskXminInvalid, InfomaskXmaxCommitted, InfomaskXmaxInvalid) into the
 // infomask of the tuple at off on buf's heap page and marks the buffer
-// with MarkDirtyHint (not WAL-logged, page LSN unchanged). buf must be
-// pinned. If the caller holds an exclusive lock through buf it is used;
-// if it holds no lock, an exclusive lock is taken and released; a share
+// with MarkDirtyHint (no heap WAL record; see the package documentation).
+// buf must be pinned. If the caller holds an exclusive lock through buf it
+// is used; if it holds no lock, an exclusive lock is taken and released; a share
 // lock is not sufficient (see the package documentation) and yields an
 // error. The caller is responsible for the bits still being correct, i.e.
 // for having checked Xmin/Xmax under the lock used here.
@@ -694,8 +663,7 @@ func SetHintBits(buf *buffer.Buffer, off page.OffsetNumber, bits tuple.Infomask)
 	if err := applyHintBits(buf.Page(), off, bits); err != nil {
 		return err
 	}
-	buf.MarkDirtyHint()
-	return nil
+	return buf.MarkDirtyHint()
 }
 
 // ReadBuffer pins heap block blk of the relation (for callers such as
