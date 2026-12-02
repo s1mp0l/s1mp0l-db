@@ -43,6 +43,13 @@ var (
 	// ErrCIDOverflow is returned when a transaction runs out of command
 	// ids.
 	ErrCIDOverflow = errors.New("txn: cannot have more than 2^32-1 commands in a transaction")
+	// ErrInFailedTransaction is wrapped (in an error coded
+	// errs.InFailedSQLTransaction, 25P02) by operations on a transaction
+	// in the InError state.
+	ErrInFailedTransaction = errors.New("current transaction is aborted, commands ignored until end of transaction block")
+	// ErrRolledBack is wrapped (in an error coded errs.TransactionRollback)
+	// by Commit of a transaction in the InError state, which aborts it.
+	ErrRolledBack = errors.New("transaction rolled back because a statement failed")
 )
 
 var _ xlog.IDSource = (*Manager)(nil)

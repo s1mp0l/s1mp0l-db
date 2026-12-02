@@ -2,7 +2,7 @@
 
 A PostgreSQL-inspired relational database written in Go from scratch to learn database internals, with ACID guarantees built in from the start.
 
-**Status:** milestones M0–M3 of the [roadmap](docs/ROADMAP.md) are done: storage, buffer pool, heap tables and a write-ahead log with crash recovery. There is no SQL, transaction manager or network server yet. Standard library only, Go 1.24.
+**Status:** milestones M0–M4 of the [roadmap](docs/ROADMAP.md) are done: storage, buffer pool, heap tables, a write-ahead log with crash recovery, and transactions with MVCC (Read Committed / Repeatable Read, row and table locks, deadlock detection). A SQL parser exists; the executor and network server do not yet. Standard library only, Go 1.24.
 
 ## What's Already Implemented ✅
 
@@ -20,8 +20,13 @@ All code lives under `internal/`:
 | M3 | `wal` | Write-ahead log storage: CRC-protected records, segments, group commit, torn-tail detection |
 | M3 | `xlog` | Control file, WAL insertion with full-page images, checkpoints, crash recovery (redo), resource managers |
 | M3 | `access/heap` (`wal.go`) | Heap changes WAL-logged and replayed; relation creation logged |
+| M4 | `lock` | Heavyweight lock manager: PostgreSQL's eight table lock modes, transaction and tuple locks, FIFO queues, deadlock detection |
+| M4 | `txn` | Transaction manager: 64-bit XIDs, WAL-logged commit log, commit/abort, snapshots, MVCC visibility rules, hint bits |
+| M4 | `access/table` | Transactional table access: insert, scan, update, delete, `SELECT FOR UPDATE` (NOWAIT, SKIP LOCKED), write-conflict waits, EvalPlanQual re-check in Read Committed, serialization failures in Repeatable Read |
+| M4 | `errs` | Errors with PostgreSQL SQLSTATE codes (40001, 40P01, 25P02, ...) |
+| M5 | `sql/ast`, `sql/parser` | SQL lexer, AST and recursive-descent parser (PostgreSQL syntax) |
 
-Durability is tested end to end in `internal/test/crash`: randomized crashes with torn writes (including crashes during recovery) and real `kill -9` of a child process. After recovery every acknowledged change is present and every page passes its checksum.
+Durability is tested end to end in `internal/test/crash`: randomized crashes with torn writes (including crashes during recovery) and real `kill -9` of a child process. After recovery every acknowledged change is present and every page passes its checksum. Concurrent bank transfers survive the same crashes with the total balance intact, every acknowledged commit present and no transaction half-applied; the isolation tests in `access/table` mirror PostgreSQL's documented behaviour at each level.
 
 ## How to Run
 
@@ -40,7 +45,7 @@ go test -race -short ./...
 ## Roadmap 🔄
 
 See **[docs/ROADMAP.md](docs/ROADMAP.md)** for the architecture, key design
-decisions and milestones M0–M10. Next up is M4: transactions and MVCC.
+decisions and milestones M0–M10. Next up is M5: catalog and a minimal SQL executor.
 
 ## What We're Learning
 

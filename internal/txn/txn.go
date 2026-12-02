@@ -10,6 +10,7 @@ import (
 
 	"github.com/s1mp0l/s1mp0l-db/internal/access/heap"
 	"github.com/s1mp0l/s1mp0l-db/internal/access/tuple"
+	"github.com/s1mp0l/s1mp0l-db/internal/errs"
 	"github.com/s1mp0l/s1mp0l-db/internal/lock"
 	"github.com/s1mp0l/s1mp0l-db/internal/txn/clog"
 	"github.com/s1mp0l/s1mp0l-db/internal/wal"
@@ -56,6 +57,12 @@ const (
 	// Failed: the commit record may or may not be durable (WAL flush
 	// failure); the transaction stays "running" until restart.
 	Failed
+	// InError: a statement of the transaction failed (Fail was called;
+	// PostgreSQL's "failed transaction block", libpq's PQTRANS_INERROR).
+	// Every operation except Abort and Commit (which aborts) fails with
+	// an error coded errs.InFailedSQLTransaction until the transaction
+	// ends.
+	InError
 )
 
 // String returns the state name.
@@ -69,6 +76,8 @@ func (s State) String() string {
 		return "aborted"
 	case Failed:
 		return "failed"
+	case InError:
+		return "in error"
 	}
 	return fmt.Sprintf("State(%d)", int(s))
 }
@@ -87,6 +96,14 @@ type Txn struct {
 
 	snap *Snapshot // transaction snapshot (RepeatableRead, Serializable)
 	xmin uint64    // xmin of the latest snapshot; guarded by m.procMu
+
+	failCause error                 // why the transaction is InError
+	locks     map[heldLock]struct{} // locks taken by LockOnce
+}
+
+type heldLock struct {
+	tag  lock.Tag
+	mode lock.Mode
 }
 
 // Begin starts a transaction. It writes nothing: an XID is assigned
@@ -129,8 +146,8 @@ func (t *Txn) AssignXID() (uint64, error) {
 	if xid := t.XID(); xid != InvalidXID {
 		return xid, nil
 	}
-	if t.state != Active {
-		return 0, ErrNotActive
+	if err := t.Usable(); err != nil {
+		return 0, err
 	}
 	if err := t.m.Err(); err != nil {
 		return 0, err
@@ -155,8 +172,8 @@ func (t *Txn) CurCID() uint32 { return t.cid }
 // its changes so far become visible to the following commands
 // (snapshots obtained afterwards).
 func (t *Txn) CommandCounterIncrement() error {
-	if t.state != Active {
-		return ErrNotActive
+	if err := t.Usable(); err != nil {
+		return err
 	}
 	if t.cid == math.MaxUint32-1 {
 		return ErrCIDOverflow
@@ -170,8 +187,8 @@ func (t *Txn) CommandCounterIncrement() error {
 // otherwise the transaction snapshot taken on the first call. The returned
 // snapshot is a private copy with CurCID set to the current command id.
 func (t *Txn) Snapshot() (*Snapshot, error) {
-	if t.state != Active {
-		return nil, ErrNotActive
+	if err := t.Usable(); err != nil {
+		return nil, err
 	}
 	var s *Snapshot
 	if t.iso == ReadCommitted {
@@ -203,7 +220,62 @@ func (t *Txn) end(s State) {
 	t.xmin = 0
 	m.procMu.Unlock()
 	t.state = s
+	t.locks = nil
 	m.locks.ReleaseAll(t.owner)
+}
+
+// Usable returns nil if the transaction can run commands: ErrNotActive if
+// it has ended, an error wrapping ErrInFailedTransaction (SQLSTATE 25P02)
+// if it is InError.
+func (t *Txn) Usable() error {
+	switch t.state {
+	case Active:
+		return nil
+	case InError:
+		return &errs.Error{Code: errs.InFailedSQLTransaction, Message: ErrInFailedTransaction.Error(), Err: ErrInFailedTransaction}
+	}
+	return ErrNotActive
+}
+
+// Fail puts an active transaction into the InError state because one of
+// its statements failed with cause (PostgreSQL aborts the transaction
+// block on any error): from now on every command fails until Abort (or
+// Commit, which then aborts). The transaction keeps its locks and stays
+// running until then. Fail on a transaction that is not Active does
+// nothing.
+func (t *Txn) Fail(cause error) {
+	if t.state == Active {
+		t.state = InError
+		t.failCause = cause
+	}
+}
+
+// FailCause returns the error passed to Fail, if the transaction is (or
+// was) InError.
+func (t *Txn) FailCause() error { return t.failCause }
+
+// LockOnce acquires the heavyweight lock (tag, mode) for the transaction
+// unless it already holds it through an earlier LockOnce call
+// (PostgreSQL's local lock table: a relation is locked once per
+// transaction, not once per statement or row). Locks are released when the
+// transaction ends. Errors (deadlock, ctx done) do not change the
+// transaction's state.
+func (t *Txn) LockOnce(ctx context.Context, tag lock.Tag, mode lock.Mode) error {
+	if err := t.Usable(); err != nil {
+		return err
+	}
+	k := heldLock{tag, mode}
+	if _, ok := t.locks[k]; ok {
+		return nil
+	}
+	if err := t.m.locks.Acquire(ctx, t.owner, tag, mode); err != nil {
+		return err
+	}
+	if t.locks == nil {
+		t.locks = map[heldLock]struct{}{}
+	}
+	t.locks[k] = struct{}{}
+	return nil
 }
 
 // Commit commits the transaction (PostgreSQL's RecordTransactionCommit and
@@ -218,11 +290,21 @@ func (t *Txn) end(s State) {
 //     committed, so a commit observed by another transaction is durable;
 //  4. all locks are released.
 //
+// A transaction that is InError is aborted instead, and an error coded
+// errs.TransactionRollback wrapping ErrRolledBack is returned.
+//
 // If inserting the record fails nothing happened; the transaction stays
 // active and should be aborted. If the flush fails, the commit's fate is
 // unknown: the transaction becomes Failed (it stays in the running set),
 // the manager fails (see ErrFailed) and the error is returned.
 func (t *Txn) Commit() error {
+	if t.state == InError {
+		// PostgreSQL turns COMMIT of a failed transaction into ROLLBACK.
+		if err := t.Abort(); err != nil {
+			return err
+		}
+		return &errs.Error{Code: errs.TransactionRollback, Message: ErrRolledBack.Error(), Err: ErrRolledBack}
+	}
 	if t.state != Active {
 		return ErrNotActive
 	}
@@ -254,7 +336,7 @@ func (t *Txn) Commit() error {
 // transaction is aborted anyway (a finished transaction without a commit
 // is aborted).
 func (t *Txn) Abort() error {
-	if t.state != Active {
+	if t.state != Active && t.state != InError {
 		return ErrNotActive
 	}
 	var err error

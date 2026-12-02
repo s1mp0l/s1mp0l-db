@@ -16,9 +16,10 @@
 package lock
 
 import (
-	"errors"
 	"fmt"
 	"time"
+
+	"github.com/s1mp0l/s1mp0l-db/internal/errs"
 )
 
 // Mode is a lock mode, ordered as in PostgreSQL.
@@ -87,8 +88,9 @@ func TupleTag(db, rel, block uint32, offset uint16) Tag {
 type Owner uint64
 
 // ErrDeadlock is returned (wrapped) by Acquire when the waiter was chosen
-// to break a deadlock (SQLSTATE 40P01).
-var ErrDeadlock = errors.New("lock: deadlock detected")
+// to break a deadlock. It is an *errs.Error with SQLSTATE 40P01
+// (errs.DeadlockDetected).
+var ErrDeadlock error = errs.New(errs.DeadlockDetected, "deadlock detected")
 
 // Conflicts reports whether a lock in mode a conflicts with one in mode b
 // held by a different owner (PostgreSQL's conflict table).

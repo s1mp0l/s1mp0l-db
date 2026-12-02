@@ -66,5 +66,15 @@
 // Txn.UpdateCheck adapts SatisfiesUpdate to heap.Check.
 //
 // Row locks are exclusive (XmaxLockOnly); there are no multixacts or
-// subtransactions.
+// subtransactions. Hints collects hint bits derived under a buffer lock
+// (e.g. by SatisfiesUpdate in a heap.Check) for setting later.
+//
+// # Failed transactions and local locks
+//
+// Fail moves a transaction whose statement failed into the InError state
+// (PostgreSQL's failed transaction block): every command then fails with
+// SQLSTATE 25P02 (errs.InFailedSQLTransaction) until Abort; Commit aborts
+// and reports errs.TransactionRollback. LockOnce takes a heavyweight lock
+// at most once per transaction (the local lock table); the transaction
+// layer for tables (package access/table) uses it for relation locks.
 package txn

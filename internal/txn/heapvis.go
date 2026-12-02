@@ -47,18 +47,68 @@ type pendingHint struct {
 // error is reported by Err, which the user must check at the end of the
 // scan (and after Fetch).
 type HeapVisibility struct {
+	snap  *Snapshot
+	o     Oracle
+	hints Hints
+	err   error
+}
+
+// Hints collects hint bits derived by the visibility functions while a
+// buffer lock prevented setting them, and sets them later with Apply (see
+// HeapVisibility). It is used by one goroutine at a time.
+type Hints struct {
 	rel     *heap.Relation
-	snap    *Snapshot
-	o       Oracle
 	pending []pendingHint
-	err     error
+}
+
+// NewHints returns an empty hint collection for tuples of rel.
+func NewHints(rel *heap.Relation) *Hints { return &Hints{rel: rel} }
+
+// Add remembers that bits may be set on the tuple at tid as long as its
+// Xmin/Xmax are still those of h. Bits already set in h are ignored; when
+// maxPendingHints hints are pending, further ones are dropped.
+func (hs *Hints) Add(tid tuple.TID, h Header, bits tuple.Infomask) {
+	if bits&^h.Infomask != 0 && len(hs.pending) < maxPendingHints {
+		hs.pending = append(hs.pending, pendingHint{tid: tid, xmin: h.Xmin, xmax: h.Xmax, bits: bits})
+	}
+}
+
+// Len returns the number of pending hints.
+func (hs *Hints) Len() int { return len(hs.pending) }
+
+// Apply sets the pending hints whose tuples still carry the XIDs they were
+// derived from, and forgets all of them. The caller must not hold any
+// buffer lock. Pages that cannot be read are skipped; only an error from
+// WAL-logging a hint-bit full-page image is returned (after which the
+// remaining hints are dropped).
+func (hs *Hints) Apply() error {
+	if len(hs.pending) == 0 {
+		return nil
+	}
+	p := hs.pending
+	hs.pending = hs.pending[:0]
+	if hs.rel == nil {
+		return nil
+	}
+	slices.SortFunc(p, func(a, b pendingHint) int { return cmp.Compare(a.tid.Block, b.tid.Block) })
+	for i := 0; i < len(p); {
+		j := i
+		for j < len(p) && p[j].tid.Block == p[i].tid.Block {
+			j++
+		}
+		if err := applyHints(hs.rel, p[i].tid.Block, p[i:j]); err != nil {
+			return err
+		}
+		i = j
+	}
+	return nil
 }
 
 // NewHeapVisibility returns a HeapVisibility for scans of rel with
 // snapshot s and status oracle o (normally the Manager). rel may be nil if
 // ApplyHints is never called.
 func NewHeapVisibility(rel *heap.Relation, s *Snapshot, o Oracle) *HeapVisibility {
-	return &HeapVisibility{rel: rel, snap: s, o: o}
+	return &HeapVisibility{snap: s, o: o, hints: Hints{rel: rel}}
 }
 
 // Snapshot returns the snapshot.
@@ -74,9 +124,7 @@ func (v *HeapVisibility) Visible(tid tuple.TID, t tuple.Tuple) bool {
 		}
 		return false
 	}
-	if hints != 0 && hints&^h.Infomask != 0 && len(v.pending) < maxPendingHints {
-		v.pending = append(v.pending, pendingHint{tid: tid, xmin: h.Xmin, xmax: h.Xmax, bits: hints})
-	}
+	v.hints.Add(tid, h, hints)
 	return ok
 }
 
@@ -84,34 +132,13 @@ func (v *HeapVisibility) Visible(tid tuple.TID, t tuple.Tuple) bool {
 func (v *HeapVisibility) Err() error { return v.err }
 
 // PendingHints returns the number of hints waiting for ApplyHints.
-func (v *HeapVisibility) PendingHints() int { return len(v.pending) }
+func (v *HeapVisibility) PendingHints() int { return v.hints.Len() }
 
 // ApplyHints sets the remembered hint bits (see the type documentation).
 // The caller must not hold any buffer lock. Pages that cannot be read are
 // skipped; only an error from WAL-logging a hint-bit full-page image is
 // returned (after which the remaining hints are dropped).
-func (v *HeapVisibility) ApplyHints() error {
-	if len(v.pending) == 0 {
-		return nil
-	}
-	hs := v.pending
-	v.pending = v.pending[:0]
-	if v.rel == nil {
-		return nil
-	}
-	slices.SortFunc(hs, func(a, b pendingHint) int { return cmp.Compare(a.tid.Block, b.tid.Block) })
-	for i := 0; i < len(hs); {
-		j := i
-		for j < len(hs) && hs[j].tid.Block == hs[i].tid.Block {
-			j++
-		}
-		if err := applyHints(v.rel, hs[i].tid.Block, hs[i:j]); err != nil {
-			return err
-		}
-		i = j
-	}
-	return nil
-}
+func (v *HeapVisibility) ApplyHints() error { return v.hints.Apply() }
 
 func applyHints(rel *heap.Relation, blk page.BlockNumber, hs []pendingHint) error {
 	buf, err := rel.ReadBuffer(blk)

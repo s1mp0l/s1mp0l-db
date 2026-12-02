@@ -4,7 +4,7 @@ Goal: a relational database written in Go that follows PostgreSQL's design
 wherever reasonable, with **ACID guarantees built in from the start** rather
 than added at the end.
 
-**Status:** M0–M3 are done (see the per-milestone status lines below); M4 is
+**Status:** M0–M4 are done (see the per-milestone status lines below); M5 is
 next. The original prototype (`pkg/storage`) has been replaced.
 
 ## Guiding principles
@@ -105,7 +105,7 @@ Each milestone has a "done when" criterion.
   Not yet WAL-logged: relation drop/truncate (no callers yet); the FSM is
   unlogged by design.
 
-### M4 — Transactions & MVCC (Isolation + Atomicity) — next
+### M4 — Transactions & MVCC (Isolation + Atomicity) ✅ done
 - XID allocation, CLOG (WAL-logged), commit/abort.
 - Snapshots, visibility rules, UPDATE = new version + `xmax` on old one, DELETE = `xmax`.
 - Write-write conflicts: wait for the other transaction, then re-check
@@ -114,6 +114,23 @@ Each milestone has a "done when" criterion.
 - **Done when:** isolation anomaly tests (dirty read, non-repeatable read, lost
   update) behave like PostgreSQL at each level; bank-transfer invariant test
   holds under concurrency and crashes.
+- **Status:** `lock` (heavyweight lock manager: PG's eight modes, relation /
+  transaction / tuple tags, FIFO queues, deadlock detection → 40P01), `txn`
+  (64-bit XIDs, WAL-logged CLOG, commit/abort, snapshots, MVCC/update/dirty
+  visibility with deferred hint bits, failed-transaction state),
+  `access/table` (transactional insert/scan/fetch/update/delete/`FOR UPDATE`
+  with table locks, wait-and-recheck on write conflicts with fair tuple-lock
+  queueing, EvalPlanQual in Read Committed, 40001 in Repeatable Read, NOWAIT /
+  SKIP LOCKED), `errs` (SQLSTATE-coded errors). Tests: isolation anomaly
+  matrix per level (dirty read, non-repeatable read, phantom, lost update,
+  write skew, delete/update races, FOR UPDATE, deadlock) and concurrent bank
+  transfers in `access/table`; bank transfers under MemFS crashes with torn
+  writes and under real `kill -9` in `internal/test/crash`.
+  Deferred: Serializable is snapshot isolation until SSI (M10; write skew is
+  allowed, as the tests document); row locks are exclusive only (no
+  multixacts, so no `FOR SHARE` / `FOR KEY SHARE` / `FOR NO KEY UPDATE`); no
+  subtransactions/savepoints; no HOT and no VACUUM, so update chains and dead
+  versions accumulate until M9.
 
 ### M5 — Catalog & minimal SQL (Consistency)
 - System catalogs as heap tables, bootstrap on `initdb`.
