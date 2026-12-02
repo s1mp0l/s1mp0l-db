@@ -12,6 +12,13 @@
 // it) and fail with 40001 in Repeatable Read. NOT NULL and CHECK
 // constraints are checked on every new row (23502, 23514). Writing
 // statements end with a command counter increment.
+//
+// Index scans (plan.IndexScan, also as the target scan of UPDATE, DELETE
+// and FOR UPDATE) evaluate their quals once to compute the B+tree bounds
+// and fetch each entry's heap tuple with the statement snapshot; the WHERE
+// clause above re-checks every row (and EvalPlanQual re-checks newer
+// versions). Index entries of new row versions and uniqueness checks
+// (23505) are handled by package access/table.
 package exec
 
 import (
@@ -69,6 +76,8 @@ func Build(p plan.Node) (Operator, error) {
 		return &valuesOp{n: n}, nil
 	case *plan.Scan:
 		return &scanOp{n: n}, nil
+	case *plan.IndexScan:
+		return &indexScanOp{n: n}, nil
 	case *plan.Filter:
 		in, err := Build(n.Input)
 		return &filterOp{in: in, pred: n.Pred}, err
@@ -119,9 +128,11 @@ func Build(p plan.Node) (Operator, error) {
 	return nil, errs.New(errs.InternalError, "exec: unknown plan node %T", p)
 }
 
-func findScan(op Operator) *scanOp {
+func findScan(op Operator) tableScan {
 	switch o := op.(type) {
 	case *scanOp:
+		return o
+	case *indexScanOp:
 		return o
 	case *filterOp:
 		return findScan(o.in)
@@ -269,7 +280,7 @@ func (o *valuesOp) Close() error { return nil }
 type scanOp struct {
 	n   *plan.Scan
 	tbl *table.Table
-	sc  *table.Scanner
+	sc  rowSource
 	cur table.Row
 }
 
@@ -502,7 +513,7 @@ func (o *limitOp) Close() error { return o.in.Close() }
 type lockRowsOp struct {
 	n    *plan.LockRows
 	in   Operator
-	scan *scanOp
+	scan tableScan
 	ec   *Context
 }
 
@@ -517,7 +528,7 @@ func (o *lockRowsOp) Next() (Row, error) {
 		if _, err := o.in.Next(); err != nil {
 			return nil, err
 		}
-		locked, ok, err := o.scan.tbl.LockRow(o.ec.Ctx, o.ec.Tx, o.scan.cur, o.n.Wait, where)
+		locked, ok, err := o.scan.table().LockRow(o.ec.Ctx, o.ec.Tx, o.scan.current(), o.n.Wait, where)
 		if err != nil {
 			return nil, err
 		}
@@ -625,7 +636,7 @@ type updateOp struct {
 	n   *plan.Update
 	ec  *Context
 	tbl *table.Table
-	sc  *table.Scanner
+	sc  rowSource
 	ret Row
 }
 
@@ -636,7 +647,7 @@ func (o *updateOp) Open(ec *Context) error {
 		return err
 	}
 	o.tbl = t
-	o.sc, err = t.Scan(ec.Ctx, ec.Tx, ec.Snapshot)
+	o.sc, err = openSource(ec, t, o.n.Scan)
 	return err
 }
 
@@ -694,7 +705,7 @@ type deleteOp struct {
 	n   *plan.Delete
 	ec  *Context
 	tbl *table.Table
-	sc  *table.Scanner
+	sc  rowSource
 	ret Row
 }
 
@@ -705,7 +716,7 @@ func (o *deleteOp) Open(ec *Context) error {
 		return err
 	}
 	o.tbl = t
-	o.sc, err = t.Scan(ec.Ctx, ec.Tx, ec.Snapshot)
+	o.sc, err = openSource(ec, t, o.n.Scan)
 	return err
 }
 

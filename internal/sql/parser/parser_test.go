@@ -92,6 +92,15 @@ var stmtTests = []struct{ in, out string }{
 	{"drop table t", "DROP TABLE t"},
 	{"drop table if exists a, s.b cascade", "DROP TABLE IF EXISTS a, s.b CASCADE"},
 	{"DROP TABLE a RESTRICT", "DROP TABLE a RESTRICT"},
+	// CREATE INDEX / DROP INDEX
+	{"create index on t (a)", "CREATE INDEX ON t (a)"},
+	{"CREATE UNIQUE INDEX t_ab ON s.t USING BTREE (a DESC, b NULLS FIRST, c ASC NULLS LAST)",
+		"CREATE UNIQUE INDEX t_ab ON s.t USING btree (a DESC, b NULLS FIRST, c ASC NULLS LAST)"},
+	{"create index concurrently if not exists i on only t (lower(a), (a + b))",
+		"CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON t ((lower(a)), ((a + b)))"},
+	{"create index index on t (\"Key\")", "CREATE INDEX index ON t (\"Key\")"},
+	{"drop index i", "DROP INDEX i"},
+	{"drop index concurrently if exists a, s.b cascade", "DROP INDEX CONCURRENTLY IF EXISTS a, s.b CASCADE"},
 
 	// INSERT
 	{"insert into t values (1, 'a'), (2, default)", "INSERT INTO t VALUES (1, 'a'), (2, DEFAULT)"},

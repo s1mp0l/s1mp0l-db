@@ -12,6 +12,7 @@ import (
 	"github.com/s1mp0l/s1mp0l-db/internal/errs"
 	"github.com/s1mp0l/s1mp0l-db/internal/sql/session"
 	"github.com/s1mp0l/s1mp0l-db/internal/storage/vfs"
+	"github.com/s1mp0l/s1mp0l-db/internal/txn"
 )
 
 // SQL crash test (milestone M5): random DDL and DML through SQL sessions
@@ -131,7 +132,7 @@ func sqlWorkload(t testing.TB, s *session.Session, rng *rand.Rand, model sqlMode
 
 // verifySQL checks the database against model through SQL.
 func verifySQL(t testing.TB, s *session.Session, model sqlModel, maxTable int) error {
-	res, err := s.Exec(context.Background(), "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' ORDER BY 1")
+	res, err := s.Exec(context.Background(), "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY 1")
 	if err != nil {
 		return err
 	}
@@ -193,6 +194,9 @@ func TestSQLCrash(t *testing.T) {
 				if err := verifySQL(t, s, model, nextTable); err != nil {
 					t.Fatalf("round %d after recovery: %v", round, err)
 				}
+				if err := verifyAllIndexes(db); err != nil {
+					t.Fatalf("round %d after recovery: %v", round, err)
+				}
 				for i := 0; i < ops; i++ {
 					sqlWorkload(t, s, rng, model, &nextTable)
 				}
@@ -228,4 +232,16 @@ func TestSQLCrash(t *testing.T) {
 			must(t, db.Close())
 		})
 	}
+}
+
+// verifyAllIndexes runs the index verifier (catalog.VerifyIndexes) on every
+// table.
+func verifyAllIndexes(db *session.DB) error {
+	tx, err := db.Catalog().Begin(txn.ReadCommitted)
+	if err != nil {
+		return err
+	}
+	defer tx.Abort()
+	_, err = db.Catalog().VerifyIndexes(context.Background(), tx)
+	return err
 }

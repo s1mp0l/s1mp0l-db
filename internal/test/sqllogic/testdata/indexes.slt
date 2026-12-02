@@ -1,0 +1,671 @@
+# B+tree indexes (M7): CREATE/DROP INDEX, PRIMARY KEY and UNIQUE
+# enforcement, index scans in the planner.
+
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, a text UNIQUE, b int, c varchar(10))
+
+# The constraint indexes exist as relations of kind 'i' with pg_index rows.
+query TT rowsort
+SELECT relname, relkind FROM pg_class WHERE relnamespace = 2200
+----
+t r
+t_a_key i
+t_pkey i
+
+query TBBTT rowsort
+SELECT c.relname, i.indisunique, i.indisprimary, i.indkey, i.indoption FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+----
+t_a_key t f 2 0
+t_pkey t t 1 0
+
+query TTB rowsort
+SELECT co.conname, co.contype, co.conindid = c.oid FROM pg_constraint co JOIN pg_class c ON c.relname = co.conname WHERE co.contype IN ('p', 'u')
+----
+t_a_key u t
+t_pkey p t
+
+statement ok
+INSERT INTO t VALUES (1, 'x', 10, 'p'), (2, 'y', 20, 'q'), (3, 'z', NULL, 'r'), (4, NULL, 40, NULL)
+
+# Unique violations (23505) with PostgreSQL's messages.
+statement error 23505 duplicate key value violates unique constraint "t_pkey"
+INSERT INTO t VALUES (1, 'new', 0, '')
+
+statement error 23505 duplicate key value violates unique constraint "t_a_key"
+INSERT INTO t VALUES (5, 'x', 0, '')
+
+statement error 23505 duplicate key value violates unique constraint "t_pkey"
+INSERT INTO t VALUES (7, 'n1', 0, ''), (7, 'n2', 0, '')
+
+statement error 23505 duplicate key value violates unique constraint "t_pkey"
+UPDATE t SET id = 2 WHERE id = 1
+
+# PRIMARY KEY implies NOT NULL; UNIQUE allows any number of NULLs.
+statement error 23502 null value in column "id" of relation "t" violates not-null constraint
+INSERT INTO t VALUES (NULL, 'w', 0, '')
+
+statement ok
+INSERT INTO t VALUES (5, NULL, 50, NULL), (6, NULL, 60, NULL)
+
+# Nothing of the failed statements is visible.
+query ITIT rowsort
+SELECT * FROM t
+----
+1 x 10 p
+2 y 20 q
+3 z NULL r
+4 NULL 40 NULL
+5 NULL 50 NULL
+6 NULL 60 NULL
+
+# Updating a row without changing its key, or deleting and re-inserting a
+# key in one transaction, is fine.
+statement ok
+UPDATE t SET b = b + 1 WHERE id = 1
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM t WHERE id = 2
+
+statement ok
+INSERT INTO t VALUES (2, 'y', 21, 'q')
+
+statement ok
+COMMIT
+
+# Swapping keys in one statement fails as in PostgreSQL (the check is
+# immediate, row by row; constraints are not deferrable).
+statement error 23505 duplicate key value violates unique constraint "t_pkey"
+UPDATE t SET id = 3 - id WHERE id IN (1, 2)
+
+# But shifting into free keys works.
+statement ok
+UPDATE t SET id = id + 100 WHERE id > 4
+
+query I rowsort
+SELECT id FROM t
+----
+1
+105
+106
+2
+3
+4
+
+statement ok
+UPDATE t SET id = id - 100 WHERE id > 100
+
+# --- Point lookups and ranges use the index.
+query T
+EXPLAIN SELECT a FROM t WHERE id = 3
+----
+Project: a
+  ->  Filter: (id = 3)
+        ->  Index Scan using t_pkey on t
+              Index Cond: (id = 3)
+
+query T
+SELECT a FROM t WHERE id = 3
+----
+z
+
+query T
+EXPLAIN SELECT a FROM t WHERE 3 < id
+----
+Project: a
+  ->  Filter: (3 < id)
+        ->  Index Scan using t_pkey on t
+              Index Cond: (3 < id)
+
+query I
+SELECT id FROM t WHERE 3 < id
+----
+4
+5
+6
+
+query I
+SELECT id FROM t WHERE id BETWEEN 2 AND 4
+----
+2
+3
+4
+
+query I
+SELECT id FROM t WHERE id > 2 AND id <= 5 AND id >= 4 AND id < 100
+----
+4
+5
+
+query I
+SELECT id FROM t WHERE id > 5 AND id < 5
+----
+
+query I
+SELECT id FROM t WHERE id = 1 AND id = 2
+----
+
+query I
+SELECT id FROM t WHERE id = NULL
+----
+
+query I
+SELECT id FROM t WHERE id < 3000000000 AND id > -3000000000 AND id <> 3
+----
+1
+2
+4
+5
+6
+
+query I
+SELECT id FROM t WHERE id = 3000000000
+----
+
+# Unusable conditions fall back to a sequential scan.
+query T
+EXPLAIN SELECT id FROM t WHERE id + 0 = 3 OR id = 4
+----
+Project: id
+  ->  Filter: (((id + 0) = 3) OR (id = 4))
+        ->  Seq Scan on t
+
+query T
+EXPLAIN SELECT id FROM t WHERE id = 1.5
+----
+Project: id
+  ->  Filter: (id::double precision = '1.5'::double precision)
+        ->  Seq Scan on t
+
+# Text and varchar keys.
+query I
+SELECT id FROM t WHERE a = 'y'
+----
+2
+
+query T
+EXPLAIN SELECT id FROM t WHERE a >= 'y'
+----
+Project: id
+  ->  Filter: (a >= 'y'::text)
+        ->  Index Scan using t_a_key on t
+              Index Cond: (a >= 'y'::text)
+
+query I
+SELECT id FROM t WHERE a >= 'y'
+----
+2
+3
+
+statement ok
+CREATE INDEX ON t (c)
+
+query I
+SELECT id FROM t WHERE c > 'p'
+----
+2
+3
+
+# IS NULL can use an index.
+query I rowsort
+SELECT id FROM t WHERE a IS NULL
+----
+4
+5
+6
+
+# --- Secondary, multi-column and DESC indexes.
+statement ok
+CREATE INDEX ON t (b DESC)
+
+statement ok
+CREATE INDEX t_cb ON t (c, b NULLS FIRST)
+
+query TTT rowsort
+SELECT c.relname, i.indkey, i.indoption FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('t_b_idx', 't_cb', 't_c_idx')
+----
+t_b_idx 3 3
+t_c_idx 4 0
+t_cb 4 3 0 2
+
+# A DESC index returns rows in descending order (index order is visible
+# without ORDER BY).
+query I
+SELECT b FROM t WHERE b > 15
+----
+60
+50
+40
+21
+
+query I
+SELECT b FROM t WHERE b <= 21
+----
+21
+11
+
+query T
+EXPLAIN SELECT b FROM t WHERE c = 'q' AND b > 0
+----
+Project: b
+  ->  Filter: ((c::text = 'q'::text) AND (b > 0))
+        ->  Index Scan using t_cb on t
+              Index Cond: ((c::text = 'q'::text) AND (b > 0))
+
+query I
+SELECT b FROM t WHERE c = 'q' AND b > 0
+----
+21
+
+statement ok
+INSERT INTO t VALUES (10, 'k', NULL, 'q'), (11, 'l', 5, 'q')
+
+query I
+SELECT id FROM t WHERE c = 'q'
+----
+2
+10
+11
+
+query I
+SELECT id FROM t WHERE c = 'q' AND b < 10
+----
+11
+
+query I
+SELECT id FROM t WHERE c = 'q' AND b IS NULL
+----
+10
+
+# --- Generated names, IF NOT EXISTS, errors.
+statement ok
+CREATE INDEX ON t (b)
+
+statement ok
+CREATE INDEX ON t (b)
+
+statement ok
+CREATE INDEX ON t (a, b)
+
+query T rowsort
+SELECT relname FROM pg_class WHERE relkind = 'i' AND relname LIKE 't_%'
+----
+t_a_b_idx
+t_a_key
+t_b_idx
+t_b_idx1
+t_b_idx2
+t_c_idx
+t_cb
+t_pkey
+
+statement error 42P07 relation "t_cb" already exists
+CREATE INDEX t_cb ON t (a)
+
+statement error 42P07 relation "t" already exists
+CREATE INDEX t ON t (a)
+
+statement notice relation "t_cb" already exists, skipping
+CREATE INDEX IF NOT EXISTS t_cb ON t (a)
+
+statement error 42P01 relation "nope" does not exist
+CREATE INDEX ON nope (a)
+
+statement error 42703 column "nope" does not exist
+CREATE INDEX ON t (nope)
+
+statement error 0A000 expression indexes are not supported
+CREATE INDEX ON t ((b + 1))
+
+statement error 0A000 CREATE INDEX CONCURRENTLY is not supported
+CREATE INDEX CONCURRENTLY ON t (b)
+
+statement error 0A000 access method "hash" is not supported
+CREATE INDEX ON t USING hash (b)
+
+statement error 42704 access method "foo" does not exist
+CREATE INDEX ON t USING foo (b)
+
+statement ok
+CREATE INDEX t_b_btree ON t USING btree (b)
+
+statement error 42809 cannot create index on relation "t_pkey"
+CREATE INDEX ON t_pkey (id)
+
+statement error 42501 permission denied: "pg_class" is a system catalog
+CREATE INDEX ON pg_class (relname)
+
+statement error 42809 "t_pkey" is an index
+SELECT * FROM t_pkey
+
+statement error 42809 "t_pkey" is not a table
+DROP TABLE t_pkey
+
+statement error 42809 "t" is not an index
+DROP INDEX t
+
+statement error 2BP01 cannot drop index t_pkey because constraint t_pkey on table t requires it
+DROP INDEX t_pkey
+
+statement error 42704 index "nope" does not exist
+DROP INDEX nope
+
+statement notice index "nope" does not exist, skipping
+DROP INDEX IF EXISTS nope
+
+statement ok
+DROP INDEX t_b_idx1, t_b_idx2, public.t_b_btree
+
+statement ok
+DROP INDEX t_a_b_idx
+
+# --- CREATE UNIQUE INDEX checks existing rows.
+statement error 23505 could not create unique index "t_c_idx1"
+CREATE UNIQUE INDEX ON t (c)
+
+statement ok
+CREATE UNIQUE INDEX t_cb_uniq ON t (c, b)
+
+# NULLs never conflict.
+statement ok
+INSERT INTO t VALUES (12, 'm', NULL, 'q')
+
+statement error 23505 duplicate key value violates unique constraint "t_cb_uniq"
+INSERT INTO t VALUES (13, 'o', 5, 'q')
+
+# Rows deleted by committed transactions do not count.
+statement ok
+DELETE FROM t WHERE id IN (11, 12)
+
+statement ok
+CREATE UNIQUE INDEX t_b_uniq ON t (b)
+
+statement ok
+INSERT INTO t VALUES (11, 'l', 5, 'q')
+
+statement error 23505 duplicate key value violates unique constraint "t_b_uniq"
+INSERT INTO t VALUES (12, 'o', 5, 'r')
+
+# --- Transactional DDL.
+statement ok
+BEGIN
+
+statement ok
+CREATE INDEX t_tmp ON t (a)
+
+query T
+EXPLAIN SELECT id FROM t WHERE a = 'z'
+----
+Project: id
+  ->  Filter: (a = 'z'::text)
+        ->  Index Scan using t_a_key on t
+              Index Cond: (a = 'z'::text)
+
+statement ok
+DROP INDEX t_b_uniq
+
+statement ok
+INSERT INTO t VALUES (20, 'dup', 5, 's')
+
+statement ok
+ROLLBACK
+
+query T
+SELECT relname FROM pg_class WHERE relname IN ('t_tmp', 't_b_uniq')
+----
+t_b_uniq
+
+statement error 23505 duplicate key value violates unique constraint "t_b_uniq"
+INSERT INTO t VALUES (20, 'dup', 5, 's')
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE u (k int PRIMARY KEY, v text)
+
+statement ok
+INSERT INTO u VALUES (1, 'a'), (2, 'b')
+
+statement ok
+CREATE INDEX u_v ON u (v)
+
+query I
+SELECT k FROM u WHERE v = 'b'
+----
+2
+
+statement ok
+ROLLBACK
+
+statement error 42P01 relation "u" does not exist
+SELECT * FROM u
+
+query T
+SELECT relname FROM pg_class WHERE relname LIKE 'u%'
+----
+
+statement ok
+BEGIN
+
+statement ok
+DROP INDEX t_b_uniq
+
+statement ok
+INSERT INTO t VALUES (20, 'dup', 5, 's')
+
+statement ok
+COMMIT
+
+query I rowsort
+SELECT id FROM t WHERE b = 5
+----
+11
+20
+
+statement ok
+DELETE FROM t WHERE id = 20
+
+# --- UPDATE / DELETE / FOR UPDATE through an index.
+query T
+EXPLAIN UPDATE t SET b = b + 1 WHERE id = 1
+----
+Update on t (Filter: (id = 1))
+  ->  Index Scan using t_pkey on t
+        Index Cond: (id = 1)
+
+query II
+UPDATE t SET b = b + 1 WHERE id = 1 RETURNING id, b
+----
+1 12
+
+query T
+EXPLAIN DELETE FROM t WHERE id > 10
+----
+Delete on t (Filter: (id > 10))
+  ->  Index Scan using t_pkey on t
+        Index Cond: (id > 10)
+
+query I
+DELETE FROM t WHERE id > 10 RETURNING id
+----
+11
+
+query T
+EXPLAIN SELECT id FROM t WHERE id = 4 FOR UPDATE
+----
+Project: id
+  ->  LockRows
+        ->  Filter: (id = 4)
+              ->  Index Scan using t_pkey on t
+                    Index Cond: (id = 4)
+
+query I
+SELECT id FROM t WHERE id = 4 FOR UPDATE
+----
+4
+
+# Parameters and stable functions are evaluated once per scan.
+query T
+EXPLAIN SELECT id FROM t WHERE id = length('abc')
+----
+Project: id
+  ->  Filter: (id = length('abc'::text))
+        ->  Index Scan using t_pkey on t
+              Index Cond: (id = length('abc'::text))
+
+query I
+SELECT id FROM t WHERE id = length('abc')
+----
+3
+
+# Joins and subqueries keep sequential scans (no join index paths yet),
+# with the same results.
+query IT
+SELECT t.id, s.a FROM t JOIN t s ON s.id = t.id WHERE t.id = 2
+----
+2 y
+
+# --- DROP TABLE removes the indexes.
+statement ok
+DROP TABLE t
+
+query T
+SELECT relname FROM pg_class WHERE relnamespace = 2200
+----
+
+query I
+SELECT indexrelid FROM pg_index
+----
+
+# --- Multi-column primary key, generated names avoiding taken ones.
+statement ok
+CREATE TABLE m (a int, b text, c int, PRIMARY KEY (a, b), UNIQUE (c, b))
+
+statement ok
+CREATE TABLE m_pkey_holder (x int)
+
+statement ok
+CREATE INDEX m2_pkey ON m (c)
+
+statement ok
+CREATE TABLE m2 (x int PRIMARY KEY)
+
+query T rowsort
+SELECT relname FROM pg_class WHERE relkind = 'i'
+----
+m2_pkey
+m2_pkey1
+m_c_b_key
+m_pkey
+
+statement ok
+INSERT INTO m VALUES (1, 'a', 1), (1, 'b', 1), (2, 'a', NULL), (2, 'b', NULL)
+
+statement error 23505 duplicate key value violates unique constraint "m_pkey"
+INSERT INTO m VALUES (1, 'a', 9)
+
+statement error 23505 duplicate key value violates unique constraint "m_c_b_key"
+INSERT INTO m VALUES (3, 'a', 1)
+
+query T
+EXPLAIN SELECT c FROM m WHERE a = 1 AND b > 'a'
+----
+Project: c
+  ->  Filter: ((a = 1) AND (b > 'a'::text))
+        ->  Index Scan using m_pkey on m
+              Index Cond: ((a = 1) AND (b > 'a'::text))
+
+query T
+SELECT b FROM m WHERE a = 1 AND b > 'a'
+----
+b
+
+query T
+EXPLAIN SELECT c FROM m WHERE b = 'a'
+----
+Project: c
+  ->  Filter: (b = 'a'::text)
+        ->  Seq Scan on m
+
+statement error 42P16 multiple primary keys for table "bad" are not allowed
+CREATE TABLE bad (a int PRIMARY KEY, b int PRIMARY KEY)
+
+statement error 42P07 relation "m_pkey" already exists
+CREATE TABLE bad (a int CONSTRAINT m_pkey PRIMARY KEY)
+
+statement error 42P01 relation "bad" does not exist
+SELECT * FROM bad
+
+# --- Ordering and NULL placement match a sequential scan + sort.
+statement ok
+CREATE TABLE o (k int, v int)
+
+statement ok
+INSERT INTO o VALUES (1, NULL), (2, 3), (3, 1), (4, NULL), (5, 2)
+
+statement ok
+CREATE INDEX o_asc ON o (v)
+
+query I
+SELECT k FROM o WHERE v >= 2
+----
+5
+2
+
+statement ok
+DROP INDEX o_asc
+
+statement ok
+CREATE INDEX o_desc_nl ON o (v DESC NULLS LAST)
+
+query I
+SELECT v FROM o WHERE v < 3
+----
+2
+1
+
+query I rowsort
+SELECT k FROM o WHERE v IS NULL
+----
+1
+4
+
+statement ok
+DROP INDEX o_desc_nl
+
+statement ok
+CREATE INDEX o_asc_nf ON o (v NULLS FIRST)
+
+query I
+SELECT v FROM o WHERE v <= 2
+----
+1
+2
+
+query I
+SELECT v FROM o WHERE v > 1
+----
+2
+3
+
+# Volatile functions are not index conditions.
+statement ok
+CREATE TABLE ts (t timestamp PRIMARY KEY)
+
+query T
+EXPLAIN SELECT t FROM ts WHERE t < clock_timestamp()
+----
+Project: t
+  ->  Filter: (t < clock_timestamp())
+        ->  Seq Scan on ts
+
+query T
+EXPLAIN SELECT t FROM ts WHERE t < now()
+----
+Project: t
+  ->  Filter: (t < now())
+        ->  Index Scan using ts_pkey on ts
+              Index Cond: (t < now())

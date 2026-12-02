@@ -119,7 +119,7 @@ func TestBootstrapAndReopen(t *testing.T) {
 		}
 		names = append(names, ti.Name)
 	}
-	want := []string{"pg_attrdef", "pg_attribute", "pg_class", "pg_constraint", "pg_database", "pg_namespace", "pg_type"}
+	want := []string{"pg_attrdef", "pg_attribute", "pg_class", "pg_constraint", "pg_database", "pg_index", "pg_namespace", "pg_type"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("catalogs %v, want %v", names, want)
 	}

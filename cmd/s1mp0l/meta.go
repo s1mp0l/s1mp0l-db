@@ -122,7 +122,7 @@ func (sh *shell) describe(name string) bool {
 	if !ok {
 		return false
 	}
-	cons, ok := sh.query(fmt.Sprintf(`SELECT conname, contype, conkey, conbin FROM pg_constraint
+	cons, ok := sh.query(fmt.Sprintf(`SELECT conname, contype, conkey, conbin, conindid FROM pg_constraint
 		WHERE conrelid = %d AND contype <> 'n' ORDER BY conname`, oid))
 	if !ok {
 		return false
@@ -144,30 +144,63 @@ func (sh *shell) describe(name string) bool {
 	}
 	printTable(sh.out, fmt.Sprintf("Table \"%s.%s\"", nsp, name), []string{"Column", "Type", "Nullable", "Default"},
 		[]bool{false, false, false, false}, cells)
-	var keys, checks []string
+	var checks []string
+	conType := map[int64]string{}
 	for _, row := range cons.Rows {
 		switch catalog.ConstraintType(row[1].Text()) {
 		case catalog.ConstraintCheck:
 			checks = append(checks, fmt.Sprintf("    \"%s\" CHECK (%s)", row[0].Text(), row[3].Text()))
 		case catalog.ConstraintPrimaryKey, catalog.ConstraintUnique:
-			kind := "PRIMARY KEY"
-			if row[1].Text() == string(catalog.ConstraintUnique) {
-				kind = "UNIQUE"
-			}
-			var colNames []string
-			for _, part := range strings.Split(strings.Trim(row[2].Text(), "{}"), ",") {
-				var n int32
-				fmt.Sscan(part, &n)
-				colNames = append(colNames, names[n])
-			}
-			keys = append(keys, fmt.Sprintf("    \"%s\" %s (%s)", row[0].Text(), kind, strings.Join(colNames, ", ")))
+			conType[row[4].Int8()] = row[1].Text()
 		}
 	}
-	slices.Sort(keys)
-	if len(keys) > 0 {
-		fmt.Fprintln(sh.out, "Key constraints (recorded; enforced from M7):")
-		for _, k := range keys {
-			fmt.Fprintln(sh.out, k)
+	idx, ok := sh.query(fmt.Sprintf(`SELECT c.relname, i.indexrelid, i.indisunique, i.indisprimary, i.indkey, i.indoption
+		FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = %d`, oid))
+	if !ok {
+		return false
+	}
+	var indexes []string
+	for _, row := range idx.Rows {
+		kind := ""
+		switch {
+		case row[3].Bool():
+			kind = "0PRIMARY KEY, "
+		case conType[row[1].Int8()] != "":
+			kind = "1UNIQUE CONSTRAINT, "
+		case row[2].Bool():
+			kind = "2UNIQUE, "
+		default:
+			kind = "3"
+		}
+		keys, opts := strings.Fields(row[4].Text()), strings.Fields(row[5].Text())
+		var colNames []string
+		for i, k := range keys {
+			var n, o int32
+			fmt.Sscan(k, &n)
+			if i < len(opts) {
+				fmt.Sscan(opts[i], &o)
+			}
+			col := names[n]
+			desc, nullsFirst := o&1 != 0, o&2 != 0
+			if desc {
+				col += " DESC"
+			}
+			if nullsFirst != desc {
+				if nullsFirst {
+					col += " NULLS FIRST"
+				} else {
+					col += " NULLS LAST"
+				}
+			}
+			colNames = append(colNames, col)
+		}
+		indexes = append(indexes, fmt.Sprintf("%s%s\x00    \"%s\" %sbtree (%s)", kind[:1], row[0].Text(), row[0].Text(), kind[1:], strings.Join(colNames, ", ")))
+	}
+	slices.Sort(indexes)
+	if len(indexes) > 0 {
+		fmt.Fprintln(sh.out, "Indexes:")
+		for _, ix := range indexes {
+			fmt.Fprintln(sh.out, ix[strings.IndexByte(ix, 0)+1:])
 		}
 	}
 	if len(checks) > 0 {

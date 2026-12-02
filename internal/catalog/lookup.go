@@ -33,6 +33,9 @@ type TableDesc struct {
 	// Constraints are all constraints (contype n, c, p, u), ordered by
 	// name.
 	Constraints []Constraint
+	// Indexes are the table's indexes, ordered by OID (the order in which
+	// PostgreSQL inserts into them and checks uniqueness).
+	Indexes []IndexDesc
 }
 
 // Column is a column of a table (a pg_attribute row plus its default).
@@ -63,6 +66,9 @@ type Constraint struct {
 	Columns []int    // conkey: attnums (NOT NULL, PRIMARY KEY, UNIQUE)
 	Expr    ast.Expr // CHECK
 	Text    string   // conbin (CHECK)
+	// IndexOID is conindid: the index enforcing a PRIMARY KEY or UNIQUE
+	// constraint (0 for other constraints).
+	IndexOID uint32
 }
 
 // ConstraintType is pg_constraint.contype.
@@ -263,6 +269,9 @@ func (c *Catalog) lookupTable(ctx context.Context, tx *txn.Txn, schema, name str
 	if err != nil || cls == nil {
 		return nil, err
 	}
+	if cls.kind == RelKindIndex {
+		return nil, errs.New(CodeWrongObjectType, "\"%s\" is an index", cls.name)
+	}
 	return c.buildDesc(snap, cls)
 }
 
@@ -313,7 +322,7 @@ func (c *Catalog) buildDesc(snap *txn.Snapshot, cls *classRow) (*TableDesc, erro
 		if datumOID(v[conRelID]) != cls.oid {
 			return nil
 		}
-		con := Constraint{OID: datumOID(v[conOID]), Name: v[conName].Text(), Type: ConstraintType(v[conType].Text())}
+		con := Constraint{OID: datumOID(v[conOID]), Name: v[conName].Text(), Type: ConstraintType(v[conType].Text()), IndexOID: datumOID(v[conIndID])}
 		if !v[conKey].IsNull() {
 			keys, err := parseIntArray(v[conKey].Text())
 			if err != nil {
@@ -341,6 +350,9 @@ func (c *Catalog) buildDesc(snap *txn.Snapshot, cls *classRow) (*TableDesc, erro
 			d.Checks = append(d.Checks, Check{Name: con.Name, Expr: con.Expr, Text: con.Text})
 		}
 	}
+	if d.Indexes, err = c.tableIndexes(snap, cls.oid); err != nil {
+		return nil, err
+	}
 	return d, nil
 }
 
@@ -360,7 +372,7 @@ func (c *Catalog) ListTables(ctx context.Context, tx *txn.Txn, includeSystem boo
 	var out []TableInfo
 	err = c.scan(PgClassOID, snap, func(tid tuple.TID, v []types.Datum) error {
 		cls := decodeClass(tid, v)
-		if cls.ns == PgCatalogNamespace && !includeSystem {
+		if cls.ns == PgCatalogNamespace && !includeSystem || cls.kind != RelKindTable {
 			return nil
 		}
 		out = append(out, TableInfo{OID: cls.oid, Schema: nss[cls.ns], Name: cls.name, Kind: cls.kind})

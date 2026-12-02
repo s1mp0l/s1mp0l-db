@@ -865,3 +865,53 @@ func TestShutdownCancelsRunningStatement(t *testing.T) {
 		t.Fatal(id, err)
 	}
 }
+
+func TestUniqueViolation(t *testing.T) {
+	ts := startServer(t, pgwire.Config{})
+	ctx := context.Background()
+	for i, mode := range []pgx.QueryExecMode{pgx.QueryExecModeCacheStatement, pgx.QueryExecModeSimpleProtocol} {
+		c := ts.connect("", mode)
+		tbl := fmt.Sprintf("uv%d", i)
+		if _, err := c.Exec(ctx, "CREATE TABLE "+tbl+" (id int PRIMARY KEY, name text, a int, b text, UNIQUE (a, b))"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Exec(ctx, "INSERT INTO "+tbl+" VALUES ($1, $2, $3, $4)", 1, "one", 7, "x"); err != nil {
+			t.Fatal(err)
+		}
+		_, err := c.Exec(ctx, "INSERT INTO "+tbl+" VALUES ($1, $2, $3, $4)", 1, "uno", 8, "y")
+		pe := wantCode(t, err, "23505")
+		if pe.Message != `duplicate key value violates unique constraint "`+tbl+`_pkey"` || pe.Detail != "Key (id)=(1) already exists." {
+			t.Errorf("%q / %q", pe.Message, pe.Detail)
+		}
+		_, err = c.Exec(ctx, "UPDATE "+tbl+" SET id = 2, a = $1, b = $2", 7, "x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.Exec(ctx, "INSERT INTO "+tbl+" VALUES (3, 'three', 7, 'x')")
+		pe = wantCode(t, err, "23505")
+		if pe.Message != `duplicate key value violates unique constraint "`+tbl+`_a_b_key"` || pe.Detail != "Key (a, b)=(7, x) already exists." {
+			t.Errorf("%q / %q", pe.Message, pe.Detail)
+		}
+		// Point lookups with parameters go through the index.
+		var name string
+		if err := c.QueryRow(ctx, "SELECT name FROM "+tbl+" WHERE id = $1", 2).Scan(&name); err != nil || name != "one" {
+			t.Fatal(name, err)
+		}
+		rows, err := c.Query(ctx, "EXPLAIN SELECT name FROM "+tbl+" WHERE id = 2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(plan, "\n"), "Index Scan using "+tbl+"_pkey on "+tbl) {
+			t.Errorf("plan %q", plan)
+		}
+		_, err = c.Exec(ctx, "DROP INDEX "+tbl+"_pkey")
+		pe = wantCode(t, err, "2BP01")
+		if pe.Hint != "You can drop constraint "+tbl+"_pkey on table "+tbl+" instead." {
+			t.Errorf("hint %q", pe.Hint)
+		}
+	}
+}

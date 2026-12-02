@@ -653,6 +653,9 @@ func (p *parser) parseExplain() ast.Stmt {
 
 func (p *parser) parseCreate() ast.Stmt {
 	start := p.expectKw("create")
+	if p.isKw("unique") || p.isKw("index") {
+		return p.parseCreateIndex(start)
+	}
 	p.expectKw("table")
 	s := &ast.CreateTableStmt{Loc: loc(start)}
 	if p.isKw("if") {
@@ -748,8 +751,96 @@ func (p *parser) parseTableConstraint() *ast.Constraint {
 	return con
 }
 
+// parseCreateIndex parses the rest of
+//
+//	CREATE [UNIQUE] INDEX [CONCURRENTLY] [[IF NOT EXISTS] name] ON table
+//	    [USING method] ( { column | (expr) | func(...) } [ASC | DESC]
+//	    [NULLS { FIRST | LAST }] [, ...] )
+func (p *parser) parseCreateIndex(start token) ast.Stmt {
+	s := &ast.CreateIndexStmt{Loc: loc(start)}
+	s.Unique = p.acceptKw("unique")
+	p.expectKw("index")
+	s.Concurrently = p.acceptKw("concurrently")
+	if p.isKw("if") {
+		p.idx++
+		p.expectKw("not")
+		p.expectKw("exists")
+		s.IfNotExists = true
+		s.Name, _ = p.colID()
+	} else if !p.isKw("on") {
+		s.Name, _ = p.colID()
+	}
+	p.expectKw("on")
+	p.acceptKw("only")
+	s.Table = p.qualifiedName()
+	if p.acceptKw("using") {
+		s.Method = strings.ToLower(p.colLabel())
+	}
+	p.expectPunct("(")
+	for {
+		s.Columns = append(s.Columns, p.parseIndexElem())
+		if !p.acceptPunct(",") {
+			break
+		}
+	}
+	p.expectPunct(")")
+	return s
+}
+
+func (p *parser) parseIndexElem() *ast.IndexElem {
+	t := p.peek()
+	el := &ast.IndexElem{Loc: loc(*t)}
+	switch {
+	case p.isPunct("("):
+		p.idx++
+		el.Expr = p.parseExpr()
+		p.expectPunct(")")
+	case isColID(t) && !(p.peekN(1).kind == tkPunct && (p.peekN(1).str == "(" || p.peekN(1).str == ".")):
+		el.Column, _ = p.colID()
+	default:
+		el.Expr = p.parsePrimary()
+	}
+	switch {
+	case p.acceptKw("asc"):
+		el.Dir = ast.SortAsc
+	case p.acceptKw("desc"):
+		el.Dir = ast.SortDesc
+	}
+	if p.acceptKw("nulls") {
+		if p.acceptKw("first") {
+			el.Nulls = ast.NullsFirst
+		} else {
+			p.expectKw("last")
+			el.Nulls = ast.NullsLast
+		}
+	}
+	return el
+}
+
 func (p *parser) parseDrop() ast.Stmt {
 	start := p.expectKw("drop")
+	if p.acceptKw("index") {
+		s := &ast.DropIndexStmt{Loc: loc(start)}
+		s.Concurrently = p.acceptKw("concurrently")
+		if p.isKw("if") {
+			p.idx++
+			p.expectKw("exists")
+			s.IfExists = true
+		}
+		for {
+			s.Indexes = append(s.Indexes, p.qualifiedName())
+			if !p.acceptPunct(",") {
+				break
+			}
+		}
+		switch {
+		case p.acceptKw("cascade"):
+			s.Behavior = ast.DropCascade
+		case p.acceptKw("restrict"):
+			s.Behavior = ast.DropRestrict
+		}
+		return s
+	}
 	p.expectKw("table")
 	s := &ast.DropTableStmt{Loc: loc(start)}
 	if p.isKw("if") {

@@ -179,6 +179,12 @@ func verifyCatalog(t testing.TB, c *catalog.Catalog, want tableModel) error {
 			return fmt.Errorf("table %s: bad descriptor %+v", name, d)
 		}
 		files[d.RelFileNode] = true
+		if len(d.Indexes) != 1 {
+			return fmt.Errorf("table %s: %d indexes, want 1 (primary key)", name, len(d.Indexes))
+		}
+		for _, ix := range d.Indexes {
+			files[ix.RelFileNode] = true
+		}
 		if err := checkDiskPages(sm, d.RelFileNode); err != nil {
 			return fmt.Errorf("table %s: %w", name, err)
 		}
@@ -203,6 +209,9 @@ func verifyCatalog(t testing.TB, c *catalog.Catalog, want tableModel) error {
 		}
 		if n != want[name] {
 			return fmt.Errorf("table %s has %d rows, want %d", name, n, want[name])
+		}
+		if _, err := c.VerifyTableIndexes(bgCtx, tx, "", name); err != nil {
+			return err
 		}
 	}
 	rels, err := sm.ListRels()
@@ -520,11 +529,11 @@ func verifyBootstrap(t testing.TB, c *catalog.Catalog) error {
 	for _, ti := range list {
 		names = append(names, ti.Name)
 	}
-	want := []string{"pg_attrdef", "pg_attribute", "pg_class", "pg_constraint", "pg_database", "pg_namespace", "pg_type"}
+	want := []string{"pg_attrdef", "pg_attribute", "pg_class", "pg_constraint", "pg_database", "pg_index", "pg_namespace", "pg_type"}
 	if !slices.Equal(names, want) {
 		return fmt.Errorf("catalogs %v", names)
 	}
-	counts := map[string]int{"pg_type": 7, "pg_namespace": 2, "pg_database": 1, "pg_class": 7, "pg_attribute": 38}
+	counts := map[string]int{"pg_type": 7, "pg_namespace": 2, "pg_database": 1, "pg_class": 8, "pg_attribute": 46}
 	for name, n := range counts {
 		d, err := c.LookupTable(bgCtx, tx, "", name)
 		if err != nil {

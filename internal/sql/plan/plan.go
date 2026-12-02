@@ -144,7 +144,7 @@ type SetOp struct {
 }
 
 // LockRows locks the rows of Input FOR UPDATE (SELECT ... FOR UPDATE).
-// Input must be a Scan of Table, possibly below a Filter whose predicate
+// Input must be a Scan or IndexScan of Table, possibly below a Filter whose predicate
 // is Where: rows changed concurrently are re-checked on their latest
 // version in Read Committed (EvalPlanQual).
 type LockRows struct {
@@ -172,8 +172,11 @@ type Insert struct {
 
 // Update updates the rows of Table satisfying Where (nil: all); Set
 // computes the new row from the old one (one expression per column).
+// Scan, if not nil, is the IndexScan finding the rows (else the table is
+// scanned sequentially); Where is still checked on every row.
 type Update struct {
 	Table     *catalog.TableDesc
+	Scan      *IndexScan
 	Where     expr.Expr
 	Set       []expr.Expr
 	Checks    []Check
@@ -184,6 +187,7 @@ type Update struct {
 // Delete deletes the rows of Table satisfying Where (nil: all).
 type Delete struct {
 	Table     *catalog.TableDesc
+	Scan      *IndexScan // as in Update
 	Where     expr.Expr
 	Returning []expr.Expr // bound over the deleted row
 	RetCols   []Column
@@ -226,8 +230,15 @@ func (n *Limit) Children() []Node    { return []Node{n.Input} }
 func (n *SetOp) Children() []Node    { return []Node{n.Left, n.Right} }
 func (n *LockRows) Children() []Node { return []Node{n.Input} }
 func (n *Insert) Children() []Node   { return []Node{n.Source} }
-func (*Update) Children() []Node     { return nil }
-func (*Delete) Children() []Node     { return nil }
+func (n *Update) Children() []Node   { return scanChild(n.Scan) }
+func (n *Delete) Children() []Node   { return scanChild(n.Scan) }
+
+func scanChild(s *IndexScan) []Node {
+	if s == nil {
+		return nil
+	}
+	return []Node{s}
+}
 
 // ---------------------------------------------------------------------------
 // Explain
@@ -317,6 +328,12 @@ func Explain(n Node) []string {
 			line = strings.Repeat("      ", depth-1) + "  ->  " + line
 		}
 		out = append(out, line)
+		if dn, ok := n.(detailer); ok {
+			pad := strings.Repeat(" ", 6*depth+2)
+			for _, d := range dn.Details() {
+				out = append(out, pad+d)
+			}
+		}
 		for _, c := range n.Children() {
 			walk(c, depth+1)
 		}
@@ -374,6 +391,8 @@ func WalkExprs(n Node, fn func(expr.Expr)) {
 		walk(n.Offset)
 	case *LockRows:
 		walk(n.Where)
+	case *IndexScan:
+		walkAll(n.Conds)
 	case *Insert:
 		walkChecks(n.Checks)
 		walkAll(n.Returning)
@@ -390,3 +409,81 @@ func WalkExprs(n Node, fn func(expr.Expr)) {
 		WalkExprs(c, fn)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Index scans
+
+// IndexQualOp is the operator of an index qualification.
+type IndexQualOp string
+
+// Index qualification operators.
+const (
+	QualEq     IndexQualOp = "="
+	QualLt     IndexQualOp = "<"
+	QualLe     IndexQualOp = "<="
+	QualGt     IndexQualOp = ">"
+	QualGe     IndexQualOp = ">="
+	QualIsNull IndexQualOp = "IS NULL"
+)
+
+// IndexQual is "indexed column Op Value": Value is an expression without
+// column references (constants, parameters, stable functions), evaluated
+// once when the scan starts; nil for QualIsNull.
+type IndexQual struct {
+	Op    IndexQualOp
+	Value expr.Expr
+}
+
+// IndexScan is an index scan of a table (PostgreSQL's IndexScan): it walks
+// Index in key order within the bounds given by the quals and returns the
+// heap rows visible to the statement snapshot, with the table's columns
+// in attnum order (like Scan). The quals only narrow the scan: the plan
+// re-checks the whole WHERE clause above it (and on the newest row version
+// for UPDATE/DELETE/FOR UPDATE in Read Committed).
+type IndexScan struct {
+	Table *catalog.TableDesc
+	Alias string
+	Cols  []Column
+	Index *catalog.IndexDesc
+	// Eq holds, for each of the first len(Eq) index columns, the
+	// equality (or IS NULL) quals on it; all of them must hold.
+	Eq [][]IndexQual
+	// Range holds the <, <=, >, >= quals on index column len(Eq).
+	Range []IndexQual
+	// Backward scans in descending index order.
+	Backward bool
+	// Conds are the quals as written (for EXPLAIN's Index Cond).
+	Conds []expr.Expr
+}
+
+func (n *IndexScan) Columns() []Column { return n.Cols }
+func (*IndexScan) Children() []Node    { return nil }
+func (n *IndexScan) Explain() string {
+	s := "Index Scan"
+	if n.Backward {
+		s += " Backward"
+	}
+	s += " using " + n.Index.Name + " on " + n.Table.Name
+	if n.Alias != "" && n.Alias != n.Table.Name {
+		s += " " + n.Alias
+	}
+	return s
+}
+
+// Details returns the extra EXPLAIN lines of the node.
+func (n *IndexScan) Details() []string {
+	if len(n.Conds) == 0 {
+		return nil
+	}
+	if len(n.Conds) == 1 {
+		return []string{"Index Cond: " + n.Conds[0].String()}
+	}
+	parts := make([]string, len(n.Conds))
+	for i, c := range n.Conds {
+		parts[i] = c.String()
+	}
+	return []string{"Index Cond: (" + strings.Join(parts, " AND ") + ")"}
+}
+
+// detailer is implemented by nodes with extra EXPLAIN lines.
+type detailer interface{ Details() []string }

@@ -16,6 +16,7 @@ const (
 	PgDatabaseOID   uint32 = 1262
 	PgAttrdefOID    uint32 = 2604
 	PgConstraintOID uint32 = 2606
+	PgIndexOID      uint32 = 2610
 	PgNamespaceOID  uint32 = 2615
 
 	// Namespaces (schemas).
@@ -37,6 +38,7 @@ const (
 // Relation kinds (pg_class.relkind).
 const (
 	RelKindTable = "r"
+	RelKindIndex = "i"
 )
 
 // Schema names.
@@ -129,8 +131,18 @@ var (
 		nn("connamespace", types.Int8),
 		nn("contype", types.Text),
 		nn("conrelid", types.Int8),
+		nn("conindid", types.Int8),
 		{name: "conkey", typ: types.Text},
 		{name: "conbin", typ: types.Text},
+	}}
+	defPgIndex = &catDef{oid: PgIndexOID, name: "pg_index", cols: []colDef{
+		nn("indexrelid", types.Int8),
+		nn("indrelid", types.Int8),
+		nn("indnatts", types.Int4),
+		nn("indisunique", types.Bool),
+		nn("indisprimary", types.Bool),
+		nn("indkey", types.Text),
+		nn("indoption", types.Text),
 	}}
 	defPgDatabase = &catDef{oid: PgDatabaseOID, name: "pg_database", cols: []colDef{
 		nn("oid", types.Int8),
@@ -139,10 +151,20 @@ var (
 
 	// catDefs lists the system catalogs in bootstrap order. pg_database
 	// must be last: its row, inserted last, marks a complete bootstrap.
-	catDefs = []*catDef{defPgNamespace, defPgType, defPgClass, defPgAttribute, defPgAttrdef, defPgConstraint, defPgDatabase}
+	catDefs = []*catDef{defPgNamespace, defPgType, defPgClass, defPgAttribute, defPgAttrdef, defPgConstraint, defPgIndex, defPgDatabase}
 )
 
 // Column numbers (0-based) of the catalogs.
+const (
+	indIndexRelID = iota
+	indRelID
+	indNatts
+	indIsUnique
+	indIsPrimary
+	indKey
+	indOption
+)
+
 const (
 	nspOID = iota
 	nspName
@@ -183,6 +205,7 @@ const (
 	conNamespace
 	conType
 	conRelID
+	conIndID
 	conKey
 	conBin
 )

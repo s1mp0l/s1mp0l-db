@@ -159,8 +159,9 @@ type plannedConstraint struct {
 //   - pg_attribute, pg_attrdef and pg_constraint rows are inserted;
 //     PRIMARY KEY implies NOT NULL; constraint names are generated as in
 //     PostgreSQL (<table>_<col>_check, <table>_check, <table>_pkey,
-//     <table>_<cols>_key, <table>_<col>_not_null), PRIMARY KEY and
-//     UNIQUE are only recorded (no index before M7);
+//     <table>_<cols>_key, <table>_<col>_not_null), avoiding the names of
+//     existing relations for PRIMARY KEY and UNIQUE, which get a unique
+//     index of the same name (primary key first; conindid);
 //   - the command counter is incremented, so the table is visible to the
 //     transaction's next commands, and to others once tx commits.
 //
@@ -215,7 +216,7 @@ func (c *Catalog) createTable(ctx context.Context, tx *txn.Txn, spec *TableSpec)
 	}
 
 	// Take the catalog locks before nameMu (nothing may block under it).
-	for _, cat := range []uint32{PgClassOID, PgAttributeOID, PgAttrdefOID, PgConstraintOID} {
+	for _, cat := range []uint32{PgClassOID, PgAttributeOID, PgAttrdefOID, PgConstraintOID, PgIndexOID} {
 		if err := c.cat(cat).tbl.LockTable(ctx, tx, lock.RowExclusive); err != nil {
 			return nil, nil, err
 		}
@@ -237,7 +238,7 @@ func (c *Catalog) createTable(ctx context.Context, tx *txn.Txn, spec *TableSpec)
 			checks++
 		}
 	}
-	exists, err := c.insertClassUnique(ctx, tx, nsOID, spec.Name, classValues(oid, spec.Name, nsOID, oid, len(d.Columns), checks))
+	exists, err := c.insertClassUnique(ctx, tx, nsOID, spec.Name, classValues(oid, spec.Name, nsOID, RelKindTable, oid, len(d.Columns), checks))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -282,14 +283,33 @@ func (c *Catalog) createTable(ctx context.Context, tx *txn.Txn, spec *TableSpec)
 			return nil, nil, err
 		}
 	}
+	// The indexes of PRIMARY KEY and UNIQUE constraints, primary key first
+	// (as PostgreSQL creates them), named after their constraints.
+	indexOf := map[*plannedConstraint]uint32{}
+	for _, pass := range []ConstraintType{ConstraintPrimaryKey, ConstraintUnique} {
+		for _, pc := range cons {
+			if pc.typ != pass {
+				continue
+			}
+			n := len(pc.keys)
+			ip := &indexPlan{name: pc.name, cols: pc.keys, desc: make([]bool, n), nullsFirst: make([]bool, n),
+				unique: true, primary: pc.typ == ConstraintPrimaryKey}
+			ix, _, err := c.buildIndex(ctx, tx, d, ip, false)
+			if err != nil {
+				return nil, nil, err
+			}
+			indexOf[pc] = ix.OID
+			d.Indexes = append(d.Indexes, *ix)
+		}
+	}
 	for _, pc := range cons {
 		conOID, err := c.m.AllocOID()
 		if err != nil {
 			return nil, nil, err
 		}
-		con := Constraint{OID: conOID, Name: pc.name, Type: pc.typ, Columns: pc.keys, Expr: pc.expr, Text: pc.text}
+		con := Constraint{OID: conOID, Name: pc.name, Type: pc.typ, Columns: pc.keys, Expr: pc.expr, Text: pc.text, IndexOID: indexOf[pc]}
 		vals := []types.Datum{oidDatum(conOID), types.NewText(pc.name), oidDatum(nsOID), types.NewText(string(pc.typ)),
-			oidDatum(oid), textOrNull(formatIntArray(pc.keys), pc.keys != nil), textOrNull(pc.text, pc.expr != nil)}
+			oidDatum(oid), oidDatum(con.IndexOID), textOrNull(formatIntArray(pc.keys), pc.keys != nil), textOrNull(pc.text, pc.expr != nil)}
 		if err := c.insertRow(ctx, tx, PgConstraintOID, vals); err != nil {
 			return nil, nil, err
 		}
@@ -485,6 +505,11 @@ func (c *Catalog) chooseConstraintNames(snap *txn.Snapshot, d *TableDesc, cons [
 	for k := range used {
 		taken[k] = true
 	}
+	rels, err := c.relationNames(snap, d.Namespace)
+	if err != nil {
+		return err
+	}
+	rels[d.Name] = true
 	for _, pc := range cons {
 		if pc.name != "" {
 			continue
@@ -508,8 +533,10 @@ func (c *Catalog) chooseConstraintNames(snap *txn.Snapshot, d *TableDesc, cons [
 			}
 			cols = strings.Join(names, "_")
 		}
+		// Constraints with an index also need a free relation name.
+		isIndex := pc.typ == ConstraintPrimaryKey || pc.typ == ConstraintUnique
 		name := makeObjectName(d.Name, cols, label)
-		for pass := 1; taken[name]; pass++ {
+		for pass := 1; taken[name] || (isIndex && rels[name]); pass++ {
 			name = makeObjectName(d.Name, cols, fmt.Sprintf("%s%d", label, pass))
 		}
 		taken[name] = true
@@ -640,10 +667,17 @@ func (c *Catalog) dropTable(ctx context.Context, tx *txn.Txn, schema, name strin
 		}
 		return nil, errs.New(errs.UndefinedTable, "table %q does not exist", qualified(schema, name))
 	}
+	if cls.kind != RelKindTable {
+		return nil, &errs.Error{Code: CodeWrongObjectType, Message: fmt.Sprintf("%q is not a table", cls.name),
+			Hint: "Use DROP INDEX to remove an index."}
+	}
 	if cls.ns == PgCatalogNamespace {
 		return nil, errs.New(errs.InsufficientPrivilege, "permission denied: %q is a system catalog", cls.name)
 	}
 	if err := c.deleteRow(ctx, tx, PgClassOID, cls.tid); err != nil {
+		return nil, err
+	}
+	if err := c.dropTableIndexes(ctx, tx, snap, cls.oid); err != nil {
 		return nil, err
 	}
 	for _, x := range []struct {

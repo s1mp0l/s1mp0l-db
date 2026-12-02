@@ -63,6 +63,8 @@ type Error struct {
 	Message string
 	// Detail is optional additional information (PostgreSQL's DETAIL).
 	Detail string
+	// Hint is an optional suggestion (PostgreSQL's HINT).
+	Hint string
 	// Err is the optional underlying cause (returned by Unwrap).
 	Err error
 }

@@ -652,6 +652,31 @@ func (s *Session) execInTxn(ctx context.Context, tx *txn.Txn, stmt ast.Stmt) (*R
 			}
 		}
 		return tag("DROP TABLE"), nil
+	case *ast.CreateIndexStmt:
+		if err := s.checkWritable("CREATE INDEX"); err != nil {
+			return nil, err
+		}
+		return s.createIndex(ctx, tx, st)
+	case *ast.DropIndexStmt:
+		if err := s.checkWritable("DROP INDEX"); err != nil {
+			return nil, err
+		}
+		if st.Concurrently {
+			return nil, errs.New(errs.FeatureNotSupported, "DROP INDEX CONCURRENTLY is not supported")
+		}
+		for _, name := range st.Indexes {
+			if name.Catalog != "" && name.Catalog != catalog.DatabaseName {
+				return nil, errs.New(errs.FeatureNotSupported, "cross-database references are not implemented: %s", ast.String(name))
+			}
+			n, err := s.db.cat.DropIndex(ctx, tx, name.Schema, name.Name, st.IfExists)
+			if err != nil {
+				return nil, err
+			}
+			if n != nil {
+				s.notice(n.Code, "%s", n.Message)
+			}
+		}
+		return tag("DROP INDEX"), nil
 	case *ast.ExplainStmt:
 		return s.explain(ctx, tx, st)
 	case ast.QueryStmt, *ast.InsertStmt, *ast.UpdateStmt, *ast.DeleteStmt:
@@ -790,6 +815,48 @@ func (s *Session) createTable(ctx context.Context, tx *txn.Txn, st *ast.CreateTa
 		s.notice(n.Code, "%s", n.Message)
 	}
 	return tag("CREATE TABLE"), nil
+}
+
+// createIndex runs CREATE INDEX. Only B+tree indexes on plain columns are
+// supported (0A000 for CONCURRENTLY, expression keys and the other
+// PostgreSQL access methods).
+func (s *Session) createIndex(ctx context.Context, tx *txn.Txn, st *ast.CreateIndexStmt) (*Result, error) {
+	if st.Concurrently {
+		return nil, errs.New(errs.FeatureNotSupported, "CREATE INDEX CONCURRENTLY is not supported")
+	}
+	if st.Table.Catalog != "" && st.Table.Catalog != catalog.DatabaseName {
+		return nil, errs.New(errs.FeatureNotSupported, "cross-database references are not implemented: %s", ast.String(st.Table))
+	}
+	switch st.Method {
+	case "", "btree":
+	case "hash", "gist", "gin", "spgist", "brin":
+		return nil, errs.New(errs.FeatureNotSupported, "access method %q is not supported", st.Method)
+	default:
+		return nil, errs.New(CodeUndefinedObject, "access method %q does not exist", st.Method)
+	}
+	spec := &catalog.IndexSpec{Name: st.Name, IfNotExists: st.IfNotExists, Schema: st.Table.Schema, Table: st.Table.Name, Unique: st.Unique}
+	for _, el := range st.Columns {
+		if el.Expr != nil {
+			return nil, errs.New(errs.FeatureNotSupported, "expression indexes are not supported")
+		}
+		desc := el.Dir == ast.SortDesc
+		nullsFirst := desc
+		switch el.Nulls {
+		case ast.NullsFirst:
+			nullsFirst = true
+		case ast.NullsLast:
+			nullsFirst = false
+		}
+		spec.Columns = append(spec.Columns, catalog.IndexColumnSpec{Name: el.Column, Desc: desc, NullsFirst: nullsFirst})
+	}
+	_, n, err := s.db.cat.CreateIndex(ctx, tx, spec)
+	if err != nil {
+		return nil, err
+	}
+	if n != nil {
+		s.notice(n.Code, "%s", n.Message)
+	}
+	return tag("CREATE INDEX"), nil
 }
 
 // FailStatement records an error raised outside statement execution (for

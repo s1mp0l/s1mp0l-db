@@ -12,6 +12,12 @@
 // crash during them and during bootstrap; after recovery the catalog
 // matches exactly the committed DDL and data, and the relation files match
 // the catalog (no orphans, no table without its file).
+// The index crash test (index_test.go, milestone M7) runs concurrent SQL
+// sessions on tables with primary keys, unique and secondary indexes,
+// including CREATE / DROP INDEX, and checks after recovery that every
+// index is consistent with its table (catalog.VerifyIndexes) and that
+// the rows match the acknowledged commits; the catalog and SQL crash
+// tests run the index verifier as well.
 //
 // The package lives outside heap and xlog because it needs both (heap
 // imports xlog). It contains no non-test code.

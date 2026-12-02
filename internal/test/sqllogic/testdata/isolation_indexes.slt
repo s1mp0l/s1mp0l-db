@@ -1,0 +1,337 @@
+# Unique indexes under concurrency (two sessions a and b), as in
+# PostgreSQL: an insert of a key that a running transaction is inserting
+# or deleting waits for that transaction, then fails if the key is still
+# there and proceeds otherwise; the outcome is the same in Read Committed
+# and Repeatable Read (uniqueness is not judged by the snapshot).
+
+statement ok
+CREATE TABLE u (id int PRIMARY KEY, v text)
+
+statement ok
+INSERT INTO u VALUES (1, 'one')
+
+# --- Concurrent inserts of the same key: the first commits.
+connection a
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO u VALUES (2, 'a')
+
+connection b
+
+statement ok
+BEGIN
+
+blocking
+statement error 23505 duplicate key value violates unique constraint "u_pkey"
+INSERT INTO u VALUES (2, 'b')
+
+connection a
+
+statement ok
+COMMIT
+
+connection b
+
+statement ok
+ROLLBACK
+
+# --- The first aborts: the second proceeds.
+connection a
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO u VALUES (3, 'a')
+
+connection b
+
+statement ok
+BEGIN
+
+blocking
+statement ok
+INSERT INTO u VALUES (3, 'b')
+
+connection a
+
+statement ok
+ROLLBACK
+
+connection b
+
+statement ok
+COMMIT
+
+query T
+SELECT v FROM u WHERE id = 3
+----
+b
+
+# --- Repeatable Read behaves the same: a key committed after the snapshot
+# was taken still conflicts.
+connection a
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query I
+SELECT id FROM u WHERE id = 1
+----
+1
+
+connection b
+
+statement ok
+INSERT INTO u VALUES (4, 'b')
+
+connection a
+
+query I
+SELECT id FROM u WHERE id = 4
+----
+
+statement error 23505 duplicate key value violates unique constraint "u_pkey"
+INSERT INTO u VALUES (4, 'a')
+
+statement ok
+ROLLBACK
+
+connection a
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+statement ok
+INSERT INTO u VALUES (5, 'a')
+
+connection b
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+blocking
+statement error 23505 duplicate key value violates unique constraint "u_pkey"
+INSERT INTO u VALUES (5, 'b')
+
+connection a
+
+statement ok
+COMMIT
+
+connection b
+
+statement ok
+ROLLBACK
+
+# --- A key being deleted by a running transaction: wait; succeed if the
+# delete commits, fail if it aborts.
+connection a
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM u WHERE id = 1
+
+connection b
+
+blocking
+statement ok
+INSERT INTO u VALUES (1, 'b')
+
+connection a
+
+statement ok
+COMMIT
+
+connection b
+
+query T
+SELECT v FROM u WHERE id = 1
+----
+b
+
+connection a
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM u WHERE id = 1
+
+connection b
+
+blocking
+statement error 23505 duplicate key value violates unique constraint "u_pkey"
+INSERT INTO u VALUES (1, 'c')
+
+connection a
+
+statement ok
+ROLLBACK
+
+# (Wait for b before a starts a transaction that b could also wait for.)
+connection b
+
+query I
+SELECT 1
+----
+1
+
+# --- An UPDATE moving a row onto a key being inserted waits too.
+connection a
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO u VALUES (6, 'a')
+
+connection b
+
+blocking
+statement error 23505 duplicate key value violates unique constraint "u_pkey"
+UPDATE u SET id = 6 WHERE id = 5
+
+connection a
+
+statement ok
+COMMIT
+
+connection b
+
+query I
+SELECT 1
+----
+1
+
+# --- Swapping keys between transactions: the second waits, then fails.
+connection a
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE u SET id = 7 WHERE id = 6
+
+connection b
+
+blocking
+statement ok
+INSERT INTO u VALUES (6, 'again')
+
+connection a
+
+statement ok
+COMMIT
+
+connection b
+
+query IT rowsort
+SELECT * FROM u
+----
+1 b
+2 a
+3 b
+4 b
+5 a
+6 again
+7 a
+
+# --- CREATE INDEX waits for writers and blocks them until it commits;
+# the writer then maintains the new index.
+connection a
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO u VALUES (8, 'x')
+
+connection b
+
+blocking
+statement error 23505 could not create unique index "u_v"
+CREATE UNIQUE INDEX u_v ON u (v)
+
+connection a
+
+statement ok
+COMMIT
+
+connection b
+
+statement ok
+DELETE FROM u WHERE id IN (3, 4, 5, 6, 7)
+
+statement ok
+BEGIN
+
+statement ok
+CREATE UNIQUE INDEX u_v ON u (v)
+
+connection a
+
+blocking
+statement error 23505 duplicate key value violates unique constraint "u_v"
+INSERT INTO u VALUES (9, 'a')
+
+connection b
+
+statement ok
+COMMIT
+
+connection a
+
+query T
+EXPLAIN SELECT id FROM u WHERE v = 'b'
+----
+Project: id
+  ->  Filter: (v = 'b'::text)
+        ->  Index Scan using u_v on u
+              Index Cond: (v = 'b'::text)
+
+query I
+SELECT id FROM u WHERE v = 'b'
+----
+1
+
+# --- DROP INDEX waits for readers of the table.
+connection a
+
+statement ok
+BEGIN
+
+query I
+SELECT id FROM u WHERE v = 'a'
+----
+2
+
+connection b
+
+blocking
+statement ok
+DROP INDEX u_v
+
+connection a
+
+query I
+SELECT id FROM u WHERE v = 'a'
+----
+2
+
+statement ok
+COMMIT
+
+connection b
+
+query T
+EXPLAIN SELECT id FROM u WHERE v = 'b'
+----
+Project: id
+  ->  Filter: (v = 'b'::text)
+        ->  Seq Scan on u
