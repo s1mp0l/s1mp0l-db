@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -79,12 +81,14 @@ func (e *env) begin(t testing.TB, iso txn.IsolationLevel) *txn.Txn {
 	return tx
 }
 
-// setup commits rows id -> val.
+// setup commits rows id -> val, inserted in ascending id order so the
+// physical (scan) order is deterministic rather than Go's randomized map
+// iteration order.
 func (e *env) setup(t testing.TB, vals map[int64]int64) {
 	t.Helper()
 	tx := e.begin(t, txn.ReadCommitted)
-	for id, v := range vals {
-		_, err := e.tbl.Insert(ctx, tx, row(id, v))
+	for _, id := range slices.Sorted(maps.Keys(vals)) {
+		_, err := e.tbl.Insert(ctx, tx, row(id, vals[id]))
 		must(t, err)
 	}
 	must(t, tx.Commit())
@@ -765,12 +769,15 @@ func TestSelfModified(t *testing.T) {
 	must(t, err)
 	r1, err := sc.Next()
 	must(t, err)
-	_, res, err := e.tbl.Update(ctx, tx, r1.TID, row(1, 11))
+	// Keep the scanned row's own id: rewriting it to a fixed id would
+	// create a second logical row with that id if the scan order differs.
+	id1, val1 := r1.Values[0].Int8(), r1.Values[1].Int8()
+	_, res, err := e.tbl.Update(ctx, tx, r1.TID, row(id1, val1+1))
 	must(t, err)
 	if res.Status != txn.TMOk {
 		t.Fatal(res)
 	}
-	_, res, err = e.tbl.Update(ctx, tx, r1.TID, row(1, 12))
+	_, res, err = e.tbl.Update(ctx, tx, r1.TID, row(id1, val1+2))
 	must(t, err)
 	if res.Status != txn.TMSelfModified {
 		t.Fatalf("second update in one command: %v", res.Status)
@@ -789,8 +796,30 @@ func TestSelfModified(t *testing.T) {
 		t.Fatalf("updated %d", n)
 	}
 	must(t, tx.Commit())
-	if got := e.committedRead(t); !eqMap(got, map[int64]int64{1: 111, 2: 120}) {
-		t.Fatalf("final %v", got)
+	want := map[int64]int64{1: 110, 2: 120}
+	want[id1]++ // the first command's single effective update
+	if got := e.committedRead(t); !eqMap(got, want) {
+		t.Fatalf("final %v, want %v", got, want)
+	}
+}
+
+// TestSetupScanOrder pins the deterministic physical order setup produces
+// (ascending id); tests that take "the first scanned row" rely on it.
+func TestSetupScanOrder(t *testing.T) {
+	for range 20 {
+		e := newEnv(t)
+		e.setup(t, map[int64]int64{1: 10, 2: 20, 3: 30, 4: 40, 5: 50})
+		tx := e.begin(t, txn.ReadCommitted)
+		sc, err := e.tbl.Scan(ctx, tx, nil)
+		must(t, err)
+		for want := int64(1); want <= 5; want++ {
+			r, err := sc.Next()
+			must(t, err)
+			if got := r.Values[0].Int8(); got != want {
+				t.Fatalf("scan position %d: id %d", want, got)
+			}
+		}
+		must(t, tx.Commit())
 	}
 }
 
