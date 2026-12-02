@@ -230,6 +230,15 @@ func (p *printer) stmt(n Stmt) {
 		} else {
 			p.dottedName(n.Name)
 		}
+	case *DeallocateStmt:
+		p.s("DEALLOCATE ")
+		if n.All {
+			p.s("ALL")
+		} else {
+			p.s(QuoteIdent(n.Name))
+		}
+	case *DiscardStmt:
+		p.s("DISCARD " + strings.ToUpper(n.Target))
 	case *ExplainStmt:
 		p.s("EXPLAIN ")
 		if len(n.Options) > 0 {

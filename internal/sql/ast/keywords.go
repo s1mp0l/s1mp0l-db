@@ -68,7 +68,9 @@ func init() {
 	}
 	for _, w := range []string{
 		"abort", "begin", "by", "cascade", "chain",
-		"characteristics", "commit", "committed", "delete", "double", "drop",
+		"characteristics", "commit", "committed", "deallocate", "delete",
+		"discard", "double", "drop", "plans", "prepare", "sequences", "temp",
+		"temporary",
 		"escape", "explain", "filter", "first", "if", "inherit", "insert",
 		"isolation", "key", "last", "level", "local", "locked", "next", "no",
 		"nowait", "nulls", "of", "over", "read", "release", "repeatable",

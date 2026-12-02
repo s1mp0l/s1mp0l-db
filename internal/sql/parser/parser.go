@@ -371,6 +371,24 @@ func (p *parser) parseStmt() ast.Stmt {
 		return p.parseShow()
 	case "explain":
 		return p.parseExplain()
+	case "deallocate":
+		p.idx++
+		p.acceptKw("prepare")
+		if p.acceptKw("all") {
+			return &ast.DeallocateStmt{Loc: loc(*t), All: true}
+		}
+		name, _ := p.colID()
+		return &ast.DeallocateStmt{Loc: loc(*t), Name: name}
+	case "discard":
+		p.idx++
+		for _, w := range []string{"all", "plans", "sequences", "temp", "temporary"} {
+			if p.acceptKw(w) {
+				if w == "temporary" {
+					w = "temp"
+				}
+				return &ast.DiscardStmt{Loc: loc(*t), Target: w}
+			}
+		}
 	}
 	p.syntaxError()
 	return nil

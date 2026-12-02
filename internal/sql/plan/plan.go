@@ -334,3 +334,59 @@ func IsModify(n Node) bool {
 	}
 	return false
 }
+
+// WalkExprs calls fn for every expression of the plan tree rooted at n,
+// including all sub-expressions, in no particular order.
+func WalkExprs(n Node, fn func(expr.Expr)) {
+	var walk func(e expr.Expr)
+	walk = func(e expr.Expr) {
+		if e == nil {
+			return
+		}
+		fn(e)
+		for _, c := range e.Children() {
+			walk(c)
+		}
+	}
+	walkAll := func(es []expr.Expr) {
+		for _, e := range es {
+			walk(e)
+		}
+	}
+	walkChecks := func(cs []Check) {
+		for _, c := range cs {
+			walk(c.Expr)
+		}
+	}
+	switch n := n.(type) {
+	case *Values:
+		for _, r := range n.Rows {
+			walkAll(r)
+		}
+	case *Filter:
+		walk(n.Pred)
+	case *Project:
+		walkAll(n.Exprs)
+	case *NestLoop:
+		walk(n.On)
+	case *Limit:
+		walk(n.Limit)
+		walk(n.Offset)
+	case *LockRows:
+		walk(n.Where)
+	case *Insert:
+		walkChecks(n.Checks)
+		walkAll(n.Returning)
+	case *Update:
+		walk(n.Where)
+		walkAll(n.Set)
+		walkChecks(n.Checks)
+		walkAll(n.Returning)
+	case *Delete:
+		walk(n.Where)
+		walkAll(n.Returning)
+	}
+	for _, c := range n.Children() {
+		WalkExprs(c, fn)
+	}
+}

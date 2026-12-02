@@ -257,7 +257,7 @@ query T colnames
 SHOW server_version
 ----
 server_version
-16.0
+16.0 (s1mp0l)
 
 # SET inside a rolled-back block is undone; SET LOCAL lasts until the block ends.
 statement ok

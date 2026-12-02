@@ -62,6 +62,8 @@ var params = []*param{
 			switch strings.ToUpper(strings.ReplaceAll(v, "-", "")) {
 			case "UTF8", "UNICODE":
 				return "UTF8", true
+			case "SQLASCII", "SQL_ASCII":
+				return "SQL_ASCII", true
 			}
 			return "", false
 		}},
@@ -86,11 +88,15 @@ var params = []*param{
 			}
 			return v, true
 		}},
+	{key: "in_hot_standby", name: "in_hot_standby", def: "off", desc: "Shows whether hot standby is currently active.", readOnly: true},
 	{key: "integer_datetimes", name: "integer_datetimes", def: "on", desc: "Shows whether datetimes are integer based.", readOnly: true},
+	{key: "intervalstyle", name: "IntervalStyle", def: "postgres", desc: "Sets the display format for interval values.", norm: oneOf("postgres")},
+	{key: "is_superuser", name: "is_superuser", def: "on", desc: "Shows whether the current user is a superuser.", readOnly: true},
 	{key: "search_path", name: "search_path", def: `"$user", public`, desc: "Sets the schema search order for names that are not schema-qualified.", norm: anyValue},
 	{key: "server_encoding", name: "server_encoding", def: "UTF8", desc: "Shows the server (database) character set encoding.", readOnly: true},
-	{key: "server_version", name: "server_version", def: "16.0", desc: "Shows the server version.", readOnly: true},
+	{key: "server_version", name: "server_version", def: "16.0 (s1mp0l)", desc: "Shows the server version.", readOnly: true},
 	{key: "server_version_num", name: "server_version_num", def: "160000", desc: "Shows the server version as an integer.", readOnly: true},
+	{key: "session_authorization", name: "session_authorization", def: "postgres", desc: "Sets the session user name.", readOnly: true},
 	{key: "standard_conforming_strings", name: "standard_conforming_strings", def: "on", desc: "Causes '...' strings to treat backslashes literally.",
 		norm: oneOf("on")},
 	{key: "statement_timeout", name: "statement_timeout", def: "0", desc: "Sets the maximum allowed duration of any statement (ms).", norm: intValue},
@@ -189,7 +195,7 @@ func (s *Session) set(st *ast.SetStmt) (*Result, error) {
 	if p.readOnly {
 		return nil, s.fail(errs.New(CodeCantChangeRuntimeParam, "parameter \"%s\" cannot be changed", p.name))
 	}
-	val := p.def
+	val := s.defaultOf(p)
 	if !st.Default {
 		v, ok := p.norm(setValueText(st))
 		if !ok {
@@ -219,7 +225,7 @@ func (s *Session) set(st *ast.SetStmt) (*Result, error) {
 		return s.setTransaction(m)
 	}
 	if st.Local {
-		if !s.block {
+		if !s.inTxBlock() {
 			s.warning(CodeNoActiveSQLTransaction, "SET LOCAL can only be used in transaction blocks")
 			return tag("SET"), nil
 		}
@@ -241,7 +247,7 @@ func (s *Session) reset(st *ast.ResetStmt) (*Result, error) {
 	if st.Name == "all" {
 		for _, p := range params {
 			if !p.readOnly && p.key != "transaction_isolation" && p.key != "transaction_read_only" {
-				s.settings[p.key] = p.def
+				s.settings[p.key] = s.defaultOf(p)
 			}
 		}
 		return tag("RESET"), nil
@@ -268,3 +274,49 @@ func (s *Session) show(st *ast.ShowStmt) (*Result, error) {
 	}
 	return &Result{Tag: "SHOW", Columns: []Column{textCol(p.name)}, Rows: [][]types.Datum{{types.NewText(s.current(p))}}}, nil
 }
+
+// defaultOf returns the value RESET restores: the startup-packet value
+// (SetStartupOption) or the built-in default.
+func (s *Session) defaultOf(p *param) string {
+	if v, ok := s.defaults[p.key]; ok {
+		return v
+	}
+	return p.def
+}
+
+// Setting returns the current value of a setting (as SHOW name shows it)
+// and its display name, or ok == false if there is no such setting.
+func (s *Session) Setting(name string) (value, displayName string, ok bool) {
+	p := lookupParam(name)
+	if p == nil {
+		return "", "", false
+	}
+	return s.current(p), p.name, true
+}
+
+// SetStartupOption applies a setting from the connection's startup packet
+// (or its "options" -c switches): like SET, but the value also becomes
+// the session default that RESET restores. Unknown settings are 42704,
+// read-only ones 55P02, invalid values 22023.
+func (s *Session) SetStartupOption(name, value string) error {
+	p := lookupParam(name)
+	if p == nil {
+		return errs.New(CodeUndefinedObject, "unrecognized configuration parameter \"%s\"", name)
+	}
+	if p.readOnly || p.key == "transaction_isolation" || p.key == "transaction_read_only" {
+		return errs.New(CodeCantChangeRuntimeParam, "parameter \"%s\" cannot be changed now", p.name)
+	}
+	v, ok := p.norm(value)
+	if !ok {
+		return errs.New(CodeInvalidParameterValue, "invalid value for parameter \"%s\": \"%s\"", p.name, value)
+	}
+	if s.defaults == nil {
+		s.defaults = map[string]string{}
+	}
+	s.defaults[p.key] = v
+	s.settings[p.key] = v
+	return nil
+}
+
+// SetUser records the session user name (session_authorization).
+func (s *Session) SetUser(user string) { s.settings["session_authorization"] = user }

@@ -142,6 +142,18 @@ type Session struct {
 	localSettings map[string]string // values before SET LOCAL (restored at block end)
 
 	notices []Notice
+
+	// Implicit transactions (see BeginImplicit).
+	implicitMode  bool // statements share one transaction until EndImplicit
+	implicitMulti bool // the implicit block is a multi-statement query string
+	implicitBlk   bool // the current block (block == true) is implicit
+
+	// Parameters of the statement being executed (ExecPrepared).
+	stmtParamTypes []types.ID
+	stmtParams     []types.Datum
+
+	prepared map[string]*Prepared // named prepared statements
+	defaults map[string]string    // startup-packet settings (restored by RESET)
 }
 
 // NewSession starts a session.
@@ -160,14 +172,15 @@ func (s *Session) Close() error {
 		err = s.tx.Abort()
 		s.tx = nil
 	}
-	s.block, s.failed = false, false
+	s.block, s.failed, s.implicitBlk, s.implicitMode = false, false, false, false
 	return err
 }
 
-// Status returns the transaction status.
+// Status returns the transaction status. An implicit transaction (see
+// BeginImplicit) counts as idle.
 func (s *Session) Status() TxStatus {
 	switch {
-	case !s.block:
+	case !s.block || s.implicitBlk:
 		return TxIdle
 	case s.failed:
 		return TxFailed
@@ -175,14 +188,59 @@ func (s *Session) Status() TxStatus {
 	return TxInBlock
 }
 
+// BeginImplicit makes the following statements (until EndImplicit) run in
+// one implicit transaction instead of one transaction each, as PostgreSQL
+// does for the statements of a simple-protocol query string and for the
+// messages of an extended-protocol batch up to Sync:
+//
+//   - The transaction starts with the first statement and is committed by
+//     EndImplicit. If a statement fails, the implicit transaction is rolled
+//     back at once (the caller skips the remaining statements) and the
+//     session is idle again.
+//   - BEGIN turns the implicit transaction into a regular transaction
+//     block that includes the statements already executed; COMMIT and
+//     ROLLBACK end it (with PostgreSQL's warning "there is no transaction
+//     in progress") and the next statement starts a new one.
+//   - multi reports whether this is an implicit transaction *block*
+//     (PostgreSQL's TBLOCK_IMPLICIT_INPROGRESS: a query string with more
+//     than one statement), in which SET LOCAL and SET TRANSACTION take
+//     effect without a warning and DISCARD ALL is not allowed.
+//
+// Inside an explicit transaction block BeginImplicit changes nothing
+// until the block ends.
+func (s *Session) BeginImplicit(multi bool) {
+	s.implicitMode, s.implicitMulti = true, multi
+}
+
+// EndImplicit ends the implicit-transaction mode, committing the implicit
+// transaction if one is open. An explicit transaction block stays open.
+func (s *Session) EndImplicit() error {
+	s.implicitMode, s.implicitMulti = false, false
+	if s.block && s.implicitBlk {
+		return s.endBlock(true)
+	}
+	return nil
+}
+
+// inTxBlock reports whether the session is in a transaction block for the
+// purpose of SET LOCAL, SET TRANSACTION and DISCARD ALL (PostgreSQL's
+// IsTransactionBlock: explicit blocks and multi-statement implicit ones).
+func (s *Session) inTxBlock() bool {
+	return s.block && (!s.implicitBlk || s.implicitMulti)
+}
+
 // Exec parses a script of ';'-separated statements and executes them one
 // by one (each in its own transaction unless inside a transaction block,
 // as psql -f does). It stops at the first error and returns the results
 // of the statements executed before it. A syntax error anywhere in the
-// script executes nothing.
+// script executes nothing (and fails an open transaction block).
+//
+// ExecSimple runs a query string the way the wire protocol's simple Query
+// message does (all statements in one implicit transaction).
 func (s *Session) Exec(ctx context.Context, sql string) ([]*Result, error) {
 	stmts, err := parser.ParseScript(sql)
 	if err != nil {
+		s.failBlock(err)
 		return nil, err
 	}
 	var out []*Result
@@ -196,10 +254,43 @@ func (s *Session) Exec(ctx context.Context, sql string) ([]*Result, error) {
 	return out, nil
 }
 
+// ExecSimple executes a query string like PostgreSQL's simple query
+// protocol: the whole string is parsed first (a syntax error executes
+// nothing), then the statements run in one implicit transaction (see
+// BeginImplicit) that is committed after the last one, unless the string
+// opens a transaction block with BEGIN. emit is called with the result of
+// each statement as soon as it completes; execution stops at the first
+// error (a statement error or an error returned by emit). It returns the
+// number of statements in the string (0: an empty query).
+func (s *Session) ExecSimple(ctx context.Context, sql string, emit func(*Result) error) (int, error) {
+	stmts, err := parser.ParseScript(sql)
+	if err != nil {
+		s.failBlock(err)
+		return 0, err
+	}
+	if len(stmts) == 0 {
+		return 0, nil
+	}
+	s.BeginImplicit(len(stmts) > 1)
+	for _, st := range stmts {
+		r, err := s.ExecStmt(ctx, st)
+		if err == nil {
+			err = emit(r)
+		}
+		if err != nil {
+			s.abortImplicit()
+			s.implicitMode, s.implicitMulti = false, false
+			return len(stmts), err
+		}
+	}
+	return len(stmts), s.EndImplicit()
+}
+
 // Query executes a single statement given as text (see ExecStmt).
 func (s *Session) Query(ctx context.Context, sql string) (*Result, error) {
 	st, err := parser.Parse(sql)
 	if err != nil {
+		s.failBlock(err)
 		return nil, err
 	}
 	return s.ExecStmt(ctx, st)
@@ -215,22 +306,60 @@ func (s *Session) warning(code errs.Code, format string, args ...any) {
 
 // ExecStmt executes one parsed statement.
 func (s *Session) ExecStmt(ctx context.Context, stmt ast.Stmt) (*Result, error) {
+	return s.statement(ctx, stmt, func(ctx context.Context) (*Result, error) { return s.exec(ctx, stmt) })
+}
+
+// statement runs fn as one statement: it applies statement_timeout,
+// starts an implicit transaction block in implicit mode, collects the
+// notices and handles errors (an error fails an explicit transaction
+// block and rolls back an implicit one).
+func (s *Session) statement(ctx context.Context, stmt ast.Stmt, fn func(ctx context.Context) (*Result, error)) (*Result, error) {
 	s.notices = nil
 	if ms := s.statementTimeout(); ms > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
 		defer cancel()
 	}
-	res, err := s.exec(ctx, stmt)
+	if s.implicitMode && !s.block {
+		s.startBlock()
+		s.implicitBlk = true
+	}
+	res, err := fn(ctx)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && s.statementTimeout() > 0 {
-			err = errs.Wrap(errs.QueryCanceled, err, "canceling statement due to statement timeout")
+		switch {
+		case errors.Is(err, context.DeadlineExceeded) && s.statementTimeout() > 0:
+			err = &errs.Error{Code: errs.QueryCanceled, Message: "canceling statement due to statement timeout"}
+		case errors.Is(err, context.Canceled) && errs.CodeOf(err) == errs.QueryCanceled:
+			err = &errs.Error{Code: errs.QueryCanceled, Message: "canceling statement due to user request"}
 		}
+		switch stmt.(type) {
+		case *ast.CommitStmt, *ast.RollbackStmt:
+		default:
+			s.failBlock(err)
+		}
+		s.abortImplicit()
 		return nil, err
 	}
 	res.Notices = s.notices
 	s.notices = nil
 	return res, nil
+}
+
+// failBlock marks an explicit transaction block failed after an error
+// outside a statement (e.g. a syntax error); like any error it rolls an
+// implicit transaction back.
+func (s *Session) failBlock(err error) {
+	if s.block && !s.implicitBlk {
+		s.fail(err)
+	}
+	s.abortImplicit()
+}
+
+// abortImplicit rolls back the implicit transaction, if one is open.
+func (s *Session) abortImplicit() {
+	if s.block && s.implicitBlk {
+		_ = s.endBlock(false)
+	}
 }
 
 func tag(t string) *Result { return &Result{Tag: t} }
@@ -258,16 +387,28 @@ func (s *Session) exec(ctx context.Context, stmt ast.Stmt) (*Result, error) {
 		return s.reset(st)
 	case *ast.ShowStmt:
 		return s.show(st)
+	case *ast.DeallocateStmt:
+		return s.deallocate(st)
+	case *ast.DiscardStmt:
+		return s.discard(st)
 	}
 	return s.inTxn(ctx, func(tx *txn.Txn) (*Result, error) { return s.execInTxn(ctx, tx, stmt) })
 }
 
-// fail marks the current block failed (if any) and returns err.
+// fail marks the current block failed (if any) and returns err. As in
+// PostgreSQL the block's transaction is aborted at once, releasing its
+// locks (so that, e.g., the other transactions of a deadlock proceed);
+// the block stays failed until ROLLBACK (or COMMIT, which rolls back).
 func (s *Session) fail(err error) error {
 	if s.block {
 		s.failed = true
 		if s.tx != nil {
 			s.tx.Fail(err)
+			aerr := s.tx.Abort()
+			s.tx = nil
+			if aerr != nil {
+				return errors.Join(err, aerr)
+			}
 		}
 	}
 	return err
@@ -292,6 +433,14 @@ func (s *Session) begin(st *ast.BeginStmt) (*Result, error) {
 	t := "BEGIN"
 	if st.Start {
 		t = "START TRANSACTION"
+	}
+	if s.block && s.implicitBlk {
+		// BEGIN turns an implicit transaction into a regular block.
+		s.implicitBlk = false
+		if _, err := s.setTransaction(st.Modes); err != nil {
+			return nil, err
+		}
+		return tag(t), nil
 	}
 	if s.block {
 		s.warning(CodeActiveSQLTransaction, "there is already a transaction in progress")
@@ -337,16 +486,21 @@ func (s *Session) endBlock(commit bool) error {
 			s.settings[k] = v
 		}
 	}
-	s.tx, s.block, s.failed, s.queried = nil, false, false, false
+	s.tx, s.block, s.failed, s.queried, s.implicitBlk = nil, false, false, false, false
 	s.blockSettings, s.localSettings = nil, nil
 	return err
 }
 
 func (s *Session) commit(chain bool) (*Result, error) {
-	if !s.block {
-		s.warning(CodeNoActiveSQLTransaction, "there is no transaction in progress")
+	if !s.block || s.implicitBlk {
 		if chain {
 			return nil, errs.New(CodeNoActiveSQLTransaction, "COMMIT AND CHAIN can only be used in transaction blocks")
+		}
+		s.warning(CodeNoActiveSQLTransaction, "there is no transaction in progress")
+		if s.block {
+			if err := s.endBlock(true); err != nil {
+				return nil, err
+			}
 		}
 		return tag("COMMIT"), nil
 	}
@@ -368,10 +522,15 @@ func (s *Session) commit(chain bool) (*Result, error) {
 }
 
 func (s *Session) rollback(chain bool) (*Result, error) {
-	if !s.block {
-		s.warning(CodeNoActiveSQLTransaction, "there is no transaction in progress")
+	if !s.block || s.implicitBlk {
 		if chain {
 			return nil, errs.New(CodeNoActiveSQLTransaction, "ROLLBACK AND CHAIN can only be used in transaction blocks")
+		}
+		s.warning(CodeNoActiveSQLTransaction, "there is no transaction in progress")
+		if s.block {
+			if err := s.endBlock(false); err != nil {
+				return nil, err
+			}
 		}
 		return tag("ROLLBACK"), nil
 	}
@@ -388,7 +547,7 @@ func (s *Session) rollback(chain bool) (*Result, error) {
 }
 
 func (s *Session) setTransaction(m ast.TransactionModes) (*Result, error) {
-	if !s.block {
+	if !s.inTxBlock() {
 		s.warning(CodeNoActiveSQLTransaction, "SET TRANSACTION can only be used in transaction blocks")
 		return tag("SET"), nil
 	}
@@ -459,7 +618,7 @@ func (s *Session) checkWritable(what string) error {
 // Statements needing a transaction
 
 func (s *Session) evalContext() *expr.EvalContext {
-	return &expr.EvalContext{TxnTimestamp: s.txStart, StmtTimestamp: time.Now()}
+	return &expr.EvalContext{TxnTimestamp: s.txStart, StmtTimestamp: time.Now(), Params: s.stmtParams}
 }
 
 func (s *Session) execInTxn(ctx context.Context, tx *txn.Txn, stmt ast.Stmt) (*Result, error) {
@@ -522,7 +681,7 @@ func (s *Session) dml(ctx context.Context, tx *txn.Txn, stmt ast.Stmt) (*Result,
 			}
 		}
 	}
-	p, err := analyzer.New(ctx, s.db.cat, tx).Analyze(stmt)
+	p, err := s.analyzer(ctx, tx).Analyze(stmt)
 	if err != nil {
 		return nil, err
 	}
@@ -581,7 +740,7 @@ func (s *Session) explain(ctx context.Context, tx *txn.Txn, st *ast.ExplainStmt)
 	default:
 		return nil, errs.New(errs.FeatureNotSupported, "EXPLAIN of this statement is not supported")
 	}
-	p, err := analyzer.New(ctx, s.db.cat, tx).Analyze(st.Stmt)
+	p, err := s.analyzer(ctx, tx).Analyze(st.Stmt)
 	if err != nil {
 		return nil, err
 	}
@@ -625,3 +784,8 @@ func (s *Session) createTable(ctx context.Context, tx *txn.Txn, st *ast.CreateTa
 	}
 	return tag("CREATE TABLE"), nil
 }
+
+// FailStatement records an error raised outside statement execution (for
+// example a wire-protocol Bind error): like a statement error it fails an
+// explicit transaction block and rolls back an implicit transaction.
+func (s *Session) FailStatement(err error) { s.failBlock(err) }
