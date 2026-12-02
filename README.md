@@ -27,65 +27,12 @@ go run main.go  # runs a page write/read round-trip demo
 - Provides abstraction over file operations
 - Ensures data persistence
 
-## Roadmap 🔄 (not implemented yet)
+## Roadmap 🔄
 
-### 2. Buffer Pool Manager (Page Cache in Memory)
-**Why needed?** Disk operations are slow, so pages need to be cached in memory.
-
-**What we'll implement:**
-- LRU (Least Recently Used) eviction algorithm
-- Pin/Unpin mechanism for page lifecycle management
-- Dirty page tracking for change detection
-
-### 3. Record Management
-**Why needed?** Pages contain records (table rows).
-
-**What we'll implement:**
-- Slots for records inside pages
-- Variable length records
-- Record deletion and updates
-
-### 4. B+ Tree Index (Fast Search Indexes)
-**Why needed?** Search without index = full table scan.
-
-**What we'll implement:**
-- Internal nodes for navigation
-- Leaf nodes for data
-- Split/Merge operations as tree grows
-
-### 5. Transaction Manager (Transactions)
-**Why needed?** ACID properties - foundation of database reliability.
-
-**What we'll implement:**
-- Write-Ahead Logging (WAL)
-- Lock Manager for transaction isolation
-- Recovery mechanism
-
-### 6. Query Engine (SQL Parser and Executor)
-**Why needed?** Users need SQL interface.
-
-**What we'll implement:**
-- Simple SQL parser (SELECT, INSERT, UPDATE, DELETE)
-- Query planner
-- Operation executor
-
-## Architecture
-
-```
-┌─────────────────┐
-│   Query Engine  │  ← SQL parsing and execution
-├─────────────────┤
-│ Transaction Mgr │  ← Transactions and locking
-├─────────────────┤
-│   B+ Tree Index │  ← Fast data search
-├─────────────────┤
-│ Record Manager  │  ← Record management
-├─────────────────┤
-│ Buffer Pool Mgr │  ← Page cache in memory  
-├─────────────────┤
-│  Disk Manager   │  ← File operations
-└─────────────────┘
-```
+The project is being redesigned as a PostgreSQL-inspired relational database
+with ACID guarantees built in from the start (MVCC, redo-only WAL, crash
+recovery, PostgreSQL wire protocol). See **[docs/ROADMAP.md](docs/ROADMAP.md)**
+for the architecture, key design decisions and milestones M0–M10.
 
 ## How to Run
 
