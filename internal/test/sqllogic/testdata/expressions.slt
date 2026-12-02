@@ -1,0 +1,170 @@
+# Expressions, operators, functions and three-valued logic.
+
+query BBBB
+SELECT NULL AND false, NULL AND true, NULL OR true, NULL OR false
+----
+f NULL t NULL
+
+query BB
+SELECT NOT NULL::bool, NULL = NULL
+----
+NULL NULL
+
+query BBBB
+SELECT NULL IS NULL, 1 IS NOT NULL, NULL IS DISTINCT FROM NULL, 1 IS DISTINCT FROM NULL
+----
+t t f t
+
+query BBB
+SELECT NULL::bool IS UNKNOWN, true IS TRUE, NULL::bool IS NOT FALSE
+----
+t t t
+
+query BBB
+SELECT 2 BETWEEN 1 AND 3, 5 NOT BETWEEN 1 AND 3, 2 BETWEEN SYMMETRIC 3 AND 1
+----
+t t t
+
+query BBBB
+SELECT 1 IN (1, 2), 3 IN (1, 2), 3 IN (1, NULL), 3 NOT IN (1, 2)
+----
+t f NULL t
+
+query BBBB
+SELECT 'abc' LIKE 'a%', 'abc' LIKE '_b_', 'ABC' ILIKE 'a%', 'abc' NOT LIKE '%z%'
+----
+t t t t
+
+query T
+SELECT CASE WHEN 1 > 2 THEN 'a' WHEN 2 > 1 THEN 'b' ELSE 'c' END
+----
+b
+
+query T colnames
+SELECT CASE 3 WHEN 1 THEN 'one' WHEN 3 THEN 'three' END
+----
+case
+three
+
+query T
+SELECT CASE WHEN false THEN 'x' END
+----
+NULL
+
+query ITI colnames
+SELECT COALESCE(NULL, 2, 3), NULLIF('a', 'a'), GREATEST(1, 5, 3)
+----
+coalesce nullif greatest
+2 NULL 5
+
+query I
+SELECT LEAST(4, NULL, 2)
+----
+2
+
+query TIT
+SELECT upper('abc'), length('héllo'), lower('ABC') || 'x'
+----
+ABC 5 abcx
+
+query TTT
+SELECT substr('hello', 2, 3), replace('aXbX', 'X', '-'), btrim('  x  ')
+----
+ell a-b- x
+
+query TT
+SELECT 'a' || NULL, concat('a', NULL, 'b')
+----
+NULL ab
+
+query IRR
+SELECT abs(-3), round(2.567, 2), sqrt(16)
+----
+3 2.57 4
+
+query T
+SELECT 1 || 'x'
+----
+1x
+
+query B
+SELECT 'abc' < 'abd'
+----
+t
+
+query B
+SELECT 1 = 1.0
+----
+t
+
+query B
+SELECT 3000000000 > 2
+----
+t
+
+statement error 42883 function nosuchfunc\(integer\) does not exist
+SELECT nosuchfunc(1)
+
+statement error 42804 argument of WHERE must be type boolean, not type integer
+SELECT 1 WHERE 1
+
+statement error 42804 argument of AND must be type boolean
+SELECT 1 AND true
+
+statement error 0A000
+SELECT count(*)
+
+statement error 0A000
+SELECT (SELECT 1)
+
+statement error 0A000
+SELECT 1 WHERE EXISTS (SELECT 1)
+
+statement error 42P02
+SELECT $1
+
+statement error 42703 column "x" does not exist
+SELECT x
+
+query B
+SELECT now() = current_timestamp
+----
+t
+
+# now() is the transaction start time: stable within a transaction.
+statement ok
+CREATE TABLE ts (t timestamp)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO ts VALUES (now())
+
+statement ok
+INSERT INTO ts SELECT now()
+
+query I
+SELECT 1 FROM (SELECT DISTINCT t FROM ts) s
+----
+1
+
+statement ok
+COMMIT
+
+query B
+SELECT clock_timestamp() >= now()
+----
+t
+
+query T colnames
+SELECT 'a'::text AS "quoted ""alias"""
+----
+quoted "alias"
+a
+
+# Short-circuit evaluation: the failing branch is not evaluated.
+query I
+SELECT CASE WHEN true THEN 1 ELSE 1/0 END
+----
+1

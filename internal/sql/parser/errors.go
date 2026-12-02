@@ -3,6 +3,8 @@ package parser
 import (
 	"fmt"
 	"unicode/utf8"
+
+	"github.com/s1mp0l/s1mp0l-db/internal/errs"
 )
 
 // SQLSTATE codes reported by the parser.
@@ -35,6 +37,10 @@ type Error struct {
 
 // Error returns the message.
 func (e *Error) Error() string { return e.Message }
+
+// SQLState returns the SQLSTATE (errs.Coder), so that errs.CodeOf works on
+// parse errors.
+func (e *Error) SQLState() errs.Code { return errs.Code(e.Code) }
 
 // LineCol returns the 1-based line and column (in characters) of the error
 // in src, which must be the text that was parsed.

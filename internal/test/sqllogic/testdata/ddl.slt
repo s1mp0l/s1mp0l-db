@@ -1,0 +1,205 @@
+# CREATE TABLE / DROP TABLE, including errors and transactional DDL.
+
+statement ok
+CREATE TABLE t1 (a int, b text)
+
+statement error 42P07 relation "t1" already exists
+CREATE TABLE t1 (x int)
+
+statement notice relation "t1" already exists, skipping
+CREATE TABLE IF NOT EXISTS t1 (x int)
+
+# IF NOT EXISTS did not change the table.
+query IT colnames
+SELECT * FROM t1
+----
+a b
+
+statement ok
+CREATE TABLE "MixedCase" ("Col" int, col int)
+
+query II colnames
+SELECT "Col", col FROM "MixedCase"
+----
+Col col
+
+statement error 42P01 relation "mixedcase" does not exist
+SELECT * FROM MixedCase
+
+statement error 42701 column "a" specified more than once
+CREATE TABLE t2 (a int, a text)
+
+statement error 42704 type "nosuchtype" does not exist
+CREATE TABLE t2 (a nosuchtype)
+
+statement error 22023
+CREATE TABLE t2 (a varchar(0))
+
+statement error 42601 conflicting NULL/NOT NULL
+CREATE TABLE t2 (a int NULL NOT NULL)
+
+statement error 42P16 multiple primary keys
+CREATE TABLE t2 (a int PRIMARY KEY, b int PRIMARY KEY)
+
+statement error 42703 column "zz" named in key does not exist
+CREATE TABLE t2 (a int, PRIMARY KEY (zz))
+
+statement error 42703 column "zz" does not exist
+CREATE TABLE t2 (a int CHECK (zz > 0))
+
+# DEFAULT and CHECK expressions are type-checked at CREATE time.
+statement error 42804 column "a" is of type integer but default expression is of type boolean
+CREATE TABLE t2 (a int DEFAULT true)
+
+statement error 42804 argument of CHECK must be type boolean, not type integer
+CREATE TABLE t2 (a int CHECK (a + 1))
+
+statement error 42P10 cannot use column reference in DEFAULT expression
+CREATE TABLE t2 (a int, b int DEFAULT a)
+
+statement error 3F000 schema "nope" does not exist
+CREATE TABLE nope.t2 (a int)
+
+statement error 42501
+CREATE TABLE pg_catalog.t2 (a int)
+
+statement ok
+CREATE TABLE public.t2 (a int)
+
+query I
+SELECT a FROM public.t2
+----
+
+# Empty column list is allowed.
+statement ok
+CREATE TABLE empty ()
+
+query I
+SELECT count FROM (SELECT 1 AS count FROM empty) AS s
+----
+
+statement ok
+DROP TABLE empty
+
+statement ok
+DROP TABLE t2
+
+statement error 42P01 table "t2" does not exist
+DROP TABLE t2
+
+statement notice table "t2" does not exist, skipping
+DROP TABLE IF EXISTS t2
+
+# Dropping several tables; a missing one fails the whole statement.
+statement ok
+CREATE TABLE d1 (a int)
+
+statement ok
+CREATE TABLE d2 (a int)
+
+statement error 42P01
+DROP TABLE d1, nope, d2
+
+statement ok
+SELECT * FROM d1
+
+statement ok
+DROP TABLE d1, d2
+
+statement error 42P01
+SELECT * FROM d2
+
+statement error 42501
+DROP TABLE pg_class
+
+# Transactional DDL: CREATE rolled back.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE tx1 (a int)
+
+statement ok
+INSERT INTO tx1 VALUES (1)
+
+query I
+SELECT a FROM tx1
+----
+1
+
+statement ok
+ROLLBACK
+
+statement error 42P01
+SELECT * FROM tx1
+
+# DROP rolled back keeps the table and its rows.
+statement ok
+INSERT INTO t1 VALUES (1, 'one')
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE t1
+
+statement error 42P01
+SELECT * FROM t1
+
+statement ok
+ROLLBACK
+
+query IT
+SELECT * FROM t1
+----
+1 one
+
+# CREATE + DROP + CREATE of the same name in one transaction.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE cdc (a int)
+
+statement ok
+DROP TABLE cdc
+
+statement ok
+CREATE TABLE cdc (b text)
+
+statement ok
+COMMIT
+
+query T colnames
+SELECT * FROM cdc
+----
+b
+
+# A failed CREATE in autocommit leaves nothing behind.
+statement error 42804
+CREATE TABLE bad (a int DEFAULT 'x' = 'y')
+
+statement error 42P01
+SELECT * FROM bad
+
+# Unsupported column types.
+statement error 0A000
+CREATE TABLE t3 (a int[])
+
+statement ok
+CREATE TABLE alltypes (b bool, i4 int4, i8 bigint, f float8, d double precision, t text, v varchar, v5 varchar(5), ts timestamp, i integer, bb boolean)
+
+query TT rowsort
+SELECT attname, atttypid FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'alltypes'
+----
+b 16
+bb 16
+d 701
+f 701
+i 23
+i4 23
+i8 20
+t 25
+ts 1114
+v 1043
+v5 1043

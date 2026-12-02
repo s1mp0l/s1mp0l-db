@@ -1,0 +1,175 @@
+# Literals, casts and type output.
+
+query IIRTB colnames
+SELECT 1, 3000000000, 1.5, 'text', true
+----
+?column? ?column? ?column? ?column? bool
+1 3000000000 1.5 text t
+
+query I colnames
+SELECT 42::int8
+----
+int8
+42
+
+query T colnames
+SELECT CAST(7 AS text)
+----
+text
+7
+
+query R
+SELECT '1e3'::float8
+----
+1000
+
+query R
+SELECT 0.1 + 0.2
+----
+0.30000000000000004
+
+query RRR
+SELECT 'NaN'::float8, 'Infinity'::float8, '-Infinity'::float8
+----
+NaN Infinity -Infinity
+
+query B
+SELECT 'yes'::boolean
+----
+t
+
+query BBB
+SELECT 't'::bool, 'off'::bool, NOT false
+----
+t f t
+
+statement error 22P02 invalid input syntax for type integer: "abc"
+SELECT 'abc'::int
+
+statement error 22P02
+SELECT 'maybe'::bool
+
+statement error 22003 out of range
+SELECT '99999999999'::int4
+
+statement error 22003 integer out of range
+SELECT 2147483647 + 1
+
+statement ok
+SELECT -2147483648
+
+query T
+SELECT 'abcdef'::varchar(3)
+----
+abc
+
+query T
+SELECT timestamp '2024-02-29 13:45:01.5'
+----
+2024-02-29 13:45:01.5
+
+query T
+SELECT '2024-01-01'::timestamp
+----
+2024-01-01 00:00:00
+
+statement error 22008
+SELECT '2023-02-29'::timestamp
+
+query B
+SELECT timestamp '2024-01-01' < timestamp '2024-01-02'
+----
+t
+
+query T
+SELECT 'it''s'
+----
+it's
+
+query T
+SELECT length(E'a\tb')
+----
+3
+
+query T
+SELECT $$dollar 'quoted'$$
+----
+dollar 'quoted'
+
+query T
+SELECT ''
+----
+(empty)
+
+query T
+SELECT NULL
+----
+NULL
+
+query T colnames
+SELECT NULL::int AS n
+----
+n
+NULL
+
+query I
+SELECT 0x1F + 0b11 + 0o7 + 1_000
+----
+1041
+
+query R
+SELECT 7 / 2.0
+----
+3.5
+
+query I
+SELECT 7 / 2
+----
+3
+
+query I
+SELECT -7 % 3
+----
+-1
+
+query R
+SELECT 2 ^ 10
+----
+1024
+
+statement error 22012 division by zero
+SELECT 1 / 0
+
+statement error 42883 operator does not exist: integer \+ boolean
+SELECT 1 + true
+
+statement error 42846 cannot cast type boolean to timestamp
+SELECT true::timestamp
+
+statement error 0A000
+SELECT 1::numeric
+
+query B
+SELECT 1::bool
+----
+t
+
+query I
+SELECT true::int
+----
+1
+
+query T
+SELECT 12.5::text || '!'
+----
+12.5!
+
+query I
+SELECT '  12  '::int
+----
+12
+
+query R
+SELECT 3.7::int + 0.0
+----
+4

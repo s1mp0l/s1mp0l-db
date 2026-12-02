@@ -4,7 +4,7 @@ Goal: a relational database written in Go that follows PostgreSQL's design
 wherever reasonable, with **ACID guarantees built in from the start** rather
 than added at the end.
 
-**Status:** M0–M4 are done (see the per-milestone status lines below); M5 is
+**Status:** M0–M5 are done (see the per-milestone status lines below); M6 is
 next. The original prototype (`pkg/storage`) has been replaced.
 
 ## Guiding principles
@@ -132,13 +132,43 @@ Each milestone has a "done when" criterion.
   subtransactions/savepoints; no HOT and no VACUUM, so update chains and dead
   versions accumulate until M9.
 
-### M5 — Catalog & minimal SQL (Consistency)
+### M5 — Catalog & minimal SQL (Consistency) ✅ done
 - System catalogs as heap tables, bootstrap on `initdb`.
 - Parser + analyzer: `CREATE/DROP TABLE`, `INSERT`, `SELECT ... WHERE`,
   `UPDATE`, `DELETE`, `BEGIN/COMMIT/ROLLBACK`, transactional DDL.
 - Constraints: `NOT NULL`, `CHECK`, `DEFAULT`.
 - Executor: seq scan, filter, projection, insert/update/delete. Embedded REPL.
 - **Done when:** sqllogictest-style test files pass.
+- **Status:** `catalog` (self-describing system catalogs with PostgreSQL's
+  bootstrap OIDs, transactional CREATE/DROP TABLE with pending file drops in
+  the commit/abort records, orphaned-file cleanup), `sql/expr` (typed
+  expressions with PostgreSQL's type resolution and coercion rules),
+  `sql/analyzer` + `sql/plan` (name resolution with aliases, `*` expansion,
+  output column naming, defaults, assignment coercion, CHECK binding),
+  `sql/exec` (Volcano operators: seq scan with the statement snapshot, filter,
+  project, nested-loop inner/left/right/cross joins, sort, distinct [on],
+  limit/offset, union/intersect/except [all], FOR UPDATE, insert/update/delete
+  with RETURNING, NOT NULL/CHECK enforcement, EvalPlanQual in Read Committed,
+  40001 in Repeatable Read), `sql/session` (autocommit, transaction blocks,
+  25P02 after errors, COMMIT of a failed block = ROLLBACK, PG warnings, SET
+  TRANSACTION, READ ONLY, SET/SHOW/RESET with transactional and LOCAL
+  semantics, statement_timeout, command tags, notices, result descriptions
+  ready for the wire protocol), `cmd/s1mp0l` (embedded psql-like shell with
+  `\dt`, `\d`, `-c`, `-f`). Tests: sqllogictest-style files in
+  `internal/test/sqllogic/testdata` (DDL, types, expressions, INSERT,
+  constraints, UPDATE/DELETE, SELECT, transactions, catalog queries, and
+  Read Committed vs Repeatable Read scenarios with two connections and
+  blocking statements), session tests (tags, statuses, deadlock, concurrent
+  increments), and a SQL crash test (random DDL/DML, MemFS crashes with torn
+  writes while a transaction is open, recovery checked through SQL).
+  Deferred: aggregates, GROUP BY/HAVING and subquery expressions (M8);
+  USING/NATURAL/FULL joins, LATERAL, UPDATE ... FROM, DELETE ... USING;
+  enforcement of PRIMARY KEY/UNIQUE (M7); savepoints; FOR SHARE / FOR KEY
+  SHARE (no multixacts); ALTER TABLE and other DDL; `numeric`, `date`,
+  `interval`, `timestamptz` types; implicit transaction blocks for
+  multi-statement query strings (M6: `Session.Exec` runs statements of a
+  script in separate transactions, like `psql -f`); streaming results
+  (rows are materialized); EXPLAIN ANALYZE and costs.
 
 ### M6 — PostgreSQL wire protocol
 - Startup, simple query protocol, error codes (SQLSTATE), multiple sessions.
@@ -154,6 +184,8 @@ Each milestone has a "done when" criterion.
 - Joins (nested loop, hash, merge), `ORDER BY` (external sort), `GROUP BY`,
   aggregates, `LIMIT/OFFSET`, subqueries, `FOREIGN KEY`.
 - `EXPLAIN`.
+- (Since M5: nested-loop joins, in-memory sort, `LIMIT/OFFSET`, `DISTINCT`,
+  set operations and a basic `EXPLAIN` without costs.)
 
 ### M9 — Maintenance & cost-based planning
 - `VACUUM` (dead tuples, FSM), visibility map, background writer.

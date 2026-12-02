@@ -1,8 +1,9 @@
-// Command s1mp0ld is a small demonstration of the storage engine as of
-// milestone M3: it opens (creating or crash-recovering) a database cluster
-// in a data directory, creates a WAL-logged heap table on first use,
-// inserts rows, makes them durable, prints the row count and shuts down
-// cleanly. There is no SQL or network server yet.
+// Command s1mp0ld will be the database server (PostgreSQL wire protocol,
+// milestone M6). Until then it is a small durability demo through the SQL
+// layer: it opens (creating or crash-recovering) the database in a data
+// directory, creates a table on first use, inserts rows in one
+// transaction, prints the row count and shuts down cleanly. Use the
+// embedded shell cmd/s1mp0l on the same directory to query the data.
 //
 // Usage:
 //
@@ -10,27 +11,16 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os"
+	"strings"
 
-	"github.com/s1mp0l/s1mp0l-db/internal/access/heap"
-	"github.com/s1mp0l/s1mp0l-db/internal/access/tuple"
-	"github.com/s1mp0l/s1mp0l-db/internal/storage/smgr"
+	"github.com/s1mp0l/s1mp0l-db/internal/catalog"
+	"github.com/s1mp0l/s1mp0l-db/internal/sql/session"
 	"github.com/s1mp0l/s1mp0l-db/internal/storage/vfs"
-	"github.com/s1mp0l/s1mp0l-db/internal/types"
-	"github.com/s1mp0l/s1mp0l-db/internal/xlog"
-)
-
-// demoRel is the relation file id of the demo table (the first OID
-// available to user objects, as in PostgreSQL).
-const demoRel = smgr.RelFileID(xlog.DefaultFirstOID)
-
-var demoDesc = tuple.NewDesc(
-	tuple.Attribute{Name: "id", Type: types.Int8, Typmod: -1},
-	tuple.Attribute{Name: "note", Type: types.Text, Typmod: -1},
 )
 
 func main() {
@@ -44,72 +34,53 @@ func main() {
 }
 
 func run(dir string, rows int) (err error) {
-	reg := xlog.NewRegistry()
-	if err := heap.RegisterRM(reg); err != nil {
-		return err
-	}
-	e, err := xlog.Open(vfs.NewOS(), dir, xlog.Options{Registry: reg})
+	db, err := session.Open(vfs.NewOS(), dir, catalog.Options{})
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, e.Close()) }()
-	if e.Recovered() {
-		fmt.Println("crash recovery performed")
-	}
-
-	exists, err := e.Smgr().Exists(demoRel, smgr.MainFork)
+	defer func() { err = errors.Join(err, db.Close()) }()
+	s := db.NewSession()
+	defer s.Close()
+	ctx := context.Background()
+	res, err := s.Exec(ctx, "CREATE TABLE IF NOT EXISTS demo (id bigint PRIMARY KEY, note text NOT NULL)")
 	if err != nil {
 		return err
 	}
-	var r *heap.Relation
-	if exists {
-		r, err = heap.OpenLogged(e, demoRel, demoDesc)
-	} else {
-		fmt.Println("creating table")
-		r, err = heap.CreateLogged(e, demoRel, demoDesc)
+	if len(res[0].Notices) == 0 {
+		fmt.Println("created table demo")
 	}
+	before, err := countRows(ctx, s)
 	if err != nil {
 		return err
 	}
-
-	before, err := count(r)
-	if err != nil {
-		return err
-	}
-	xid := e.RecoveredNextXID() // no transaction manager yet (M4)
-	for i := 0; i < rows; i++ {
-		id := int64(before + i)
-		vals := []types.Datum{types.NewInt8(id), types.NewText(fmt.Sprintf("row %d", id))}
-		if _, err := r.Insert(vals, xid, 0); err != nil {
+	if rows > 0 {
+		var b strings.Builder
+		b.WriteString("INSERT INTO demo VALUES ")
+		for i := 0; i < rows; i++ {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			id := before + i
+			fmt.Fprintf(&b, "(%d, 'row %d')", id, id)
+		}
+		// One autocommit statement: durable once Exec returns.
+		if _, err := s.Exec(ctx, b.String()); err != nil {
 			return err
 		}
 	}
-	// Make the inserts durable ("commit").
-	if err := e.Flush(e.Log().InsertLSN()); err != nil {
-		return err
-	}
-	after, err := count(r)
+	after, err := countRows(ctx, s)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("inserted %d rows; table now has %d rows (data directory %s)\n", rows, after, dir)
+	fmt.Printf("inserted %d rows; table demo now has %d rows (data directory %s)\n", rows, after, dir)
 	return nil
 }
 
-func count(r *heap.Relation) (int, error) {
-	s, err := r.Scan(heap.SeeAll)
+// countRows counts the rows of demo (aggregates arrive in M8).
+func countRows(ctx context.Context, s *session.Session) (int, error) {
+	r, err := s.Query(ctx, "SELECT id FROM demo")
 	if err != nil {
 		return 0, err
 	}
-	n := 0
-	for {
-		_, _, err := s.Next()
-		if err == io.EOF {
-			return n, nil
-		}
-		if err != nil {
-			return 0, err
-		}
-		n++
-	}
+	return len(r.Rows), nil
 }

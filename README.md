@@ -2,11 +2,11 @@
 
 A PostgreSQL-inspired relational database written in Go from scratch to learn database internals, with ACID guarantees built in from the start.
 
-**Status:** milestones M0–M4 of the [roadmap](docs/ROADMAP.md) are done: storage, buffer pool, heap tables, a write-ahead log with crash recovery, and transactions with MVCC (Read Committed / Repeatable Read, row and table locks, deadlock detection). A SQL parser exists; the executor and network server do not yet. Standard library only, Go 1.24.
+**Status:** milestones M0–M5 of the [roadmap](docs/ROADMAP.md) are done: storage, buffer pool, heap tables, a write-ahead log with crash recovery, transactions with MVCC (Read Committed / Repeatable Read, row and table locks, deadlock detection), system catalogs with transactional DDL, and a SQL engine (parser, analyzer, Volcano executor, sessions with PostgreSQL transaction semantics) behind an embedded `psql`-like shell. The network server (PostgreSQL wire protocol) is next (M6). Standard library only, Go 1.24.
 
 ## What's Already Implemented ✅
 
-All code lives under `internal/`:
+All code lives under `internal/` (commands under `cmd/`):
 
 | Milestone | Package | What it does |
 |---|---|---|
@@ -25,16 +25,31 @@ All code lives under `internal/`:
 | M4 | `access/table` | Transactional table access: insert, scan, update, delete, `SELECT FOR UPDATE` (NOWAIT, SKIP LOCKED), write-conflict waits, EvalPlanQual re-check in Read Committed, serialization failures in Repeatable Read |
 | M4 | `errs` | Errors with PostgreSQL SQLSTATE codes (40001, 40P01, 25P02, ...) |
 | M5 | `sql/ast`, `sql/parser` | SQL lexer, AST and recursive-descent parser (PostgreSQL syntax) |
+| M5 | `catalog` | System catalogs as heap tables (`pg_class`, `pg_attribute`, `pg_type`, `pg_namespace`, `pg_attrdef`, `pg_constraint`, `pg_database`), bootstrap, transactional `CREATE TABLE` / `DROP TABLE`, orphaned-file cleanup |
+| M5 | `sql/expr` | Typed expressions: PostgreSQL type resolution and coercion rules, three-valued logic, built-in operators and functions |
+| M5 | `sql/analyzer`, `sql/plan` | Semantic analysis against the catalog (names, aliases, `*`, types, defaults, constraints) producing plan trees |
+| M5 | `sql/exec` | Volcano executor: seq scan, filter, projection, nested-loop joins, sort, distinct, limit, set operations, `FOR UPDATE`, insert/update/delete with `RETURNING`, `NOT NULL` / `CHECK` enforcement |
+| M5 | `sql/session` | Sessions: autocommit, `BEGIN`/`COMMIT`/`ROLLBACK`, failed-transaction (25P02) handling, isolation levels, `SET`/`SHOW`, command tags, notices |
+| M5 | `cmd/s1mp0l` | Embedded `psql`-like shell (`\dt`, `\d`, aligned output) |
+| M5 | `test/sqllogic` | sqllogictest-style runner (with multi-session isolation tests) and SQL test files |
 
-Durability is tested end to end in `internal/test/crash`: randomized crashes with torn writes (including crashes during recovery) and real `kill -9` of a child process. After recovery every acknowledged change is present and every page passes its checksum. Concurrent bank transfers survive the same crashes with the total balance intact, every acknowledged commit present and no transaction half-applied; the isolation tests in `access/table` mirror PostgreSQL's documented behaviour at each level.
+Durability is tested end to end in `internal/test/crash`: randomized crashes with torn writes (including crashes during recovery) and real `kill -9` of a child process. After recovery every acknowledged change is present and every page passes its checksum. Concurrent bank transfers survive the same crashes with the total balance intact, every acknowledged commit present and no transaction half-applied; random SQL workloads (DDL, DML, committed and rolled-back blocks) recover to exactly their committed state. The isolation tests in `access/table` and the SQL isolation scenarios in `internal/test/sqllogic/testdata/isolation.slt` mirror PostgreSQL's documented behaviour at each level.
+
+### SQL supported so far
+
+`CREATE TABLE [IF NOT EXISTS]` (`NOT NULL`, `DEFAULT`, `CHECK`, `PRIMARY KEY`/`UNIQUE` recorded but not yet enforced — M7), `DROP TABLE [IF EXISTS]`, `INSERT ... VALUES / SELECT / DEFAULT VALUES`, `UPDATE ... SET ... WHERE`, `DELETE ... WHERE`, `RETURNING`, `SELECT [DISTINCT [ON]] ... FROM` tables, subqueries and `[INNER|LEFT|RIGHT|CROSS] JOIN ... ON` / comma joins `WHERE ... ORDER BY ... LIMIT/OFFSET [FOR UPDATE [NOWAIT|SKIP LOCKED]]`, `VALUES`, `UNION/INTERSECT/EXCEPT [ALL]`, `EXPLAIN`, `BEGIN/START TRANSACTION [ISOLATION LEVEL ...] [READ ONLY]`, `COMMIT/END`, `ROLLBACK/ABORT`, `SET TRANSACTION`, `SET/RESET/SHOW` for a few settings (`transaction_isolation`, `default_transaction_isolation`, `statement_timeout`, ...). The catalogs are queryable (`SELECT relname FROM pg_class`). Aggregates, `GROUP BY` and subquery expressions come with M8.
 
 ## How to Run
 
 ```bash
 # requires Go 1.24+ (https://go.dev/dl/)
 
-# Demo: opens (or recovers) a database in ./s1mp0l-data, creates a table on
-# first use, inserts rows durably, prints the row count and shuts down.
+# Embedded SQL shell on a data directory (created on first use)
+go run ./cmd/s1mp0l -D s1mp0l-data
+go run ./cmd/s1mp0l -D s1mp0l-data -c "CREATE TABLE t (id int PRIMARY KEY, note text); INSERT INTO t VALUES (1, 'hi')"
+go run ./cmd/s1mp0l -D s1mp0l-data -f script.sql
+
+# Durability demo (will become the server in M6): inserts rows through SQL
 go run ./cmd/s1mp0ld -D s1mp0l-data -rows 1000
 
 # Tests (the race detector needs cgo)
@@ -42,10 +57,32 @@ go test ./...
 go test -race -short ./...
 ```
 
+Example session:
+
+```
+s1mp0l=> CREATE TABLE accounts (id int PRIMARY KEY, owner text NOT NULL, balance float8 DEFAULT 0 CHECK (balance >= 0));
+CREATE TABLE
+s1mp0l=> INSERT INTO accounts VALUES (1, 'alice', 100), (2, 'bob', DEFAULT);
+INSERT 0 2
+s1mp0l=> SELECT * FROM accounts ORDER BY id;
+ id | owner | balance
+----+-------+---------
+  1 | alice |     100
+  2 | bob   |       0
+(2 rows)
+
+s1mp0l=> UPDATE accounts SET balance = balance - 200 WHERE id = 1;
+ERROR:  23514: new row for relation "accounts" violates check constraint "accounts_balance_check"
+DETAIL:  Failing row contains (1, alice, -100).
+```
+
+Meta-commands: `\dt` (list tables), `\d name` (describe a table), `\?`, `\q`.
+
 ## Roadmap 🔄
 
 See **[docs/ROADMAP.md](docs/ROADMAP.md)** for the architecture, key design
-decisions and milestones M0–M10. Next up is M5: catalog and a minimal SQL executor.
+decisions and milestones M0–M10. Next up is M6: the PostgreSQL wire protocol,
+so that `psql` and `pgx` can connect.
 
 ## What We're Learning
 

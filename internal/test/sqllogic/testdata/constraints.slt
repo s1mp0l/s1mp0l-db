@@ -1,0 +1,132 @@
+# NOT NULL, CHECK, DEFAULT and PRIMARY KEY implying NOT NULL.
+
+statement ok
+CREATE TABLE p (id int PRIMARY KEY, name text NOT NULL, qty int CHECK (qty >= 0), price float8 DEFAULT 9.99 CHECK (price > 0), CONSTRAINT qty_small CHECK (qty < 100))
+
+statement ok
+INSERT INTO p VALUES (1, 'apple', 5, 1.0)
+
+statement error 23502 null value in column "id" of relation "p" violates not-null constraint
+INSERT INTO p (name) VALUES ('nokey')
+
+statement error 23502 null value in column "name" of relation "p" violates not-null constraint
+INSERT INTO p (id) VALUES (2)
+
+statement error 23514 new row for relation "p" violates check constraint "p_qty_check"
+INSERT INTO p VALUES (2, 'pear', -1)
+
+statement error 23514 new row for relation "p" violates check constraint "qty_small"
+INSERT INTO p VALUES (2, 'pear', 100)
+
+statement error 23514 new row for relation "p" violates check constraint "p_price_check"
+INSERT INTO p VALUES (2, 'pear', 1, 0)
+
+# A NULL CHECK result passes.
+statement ok
+INSERT INTO p VALUES (2, 'pear', NULL)
+
+query ITIR rowsort
+SELECT * FROM p
+----
+1 apple 5 1
+2 pear NULL 9.99
+
+# UPDATE is checked too, on the new row.
+statement error 23514 p_qty_check
+UPDATE p SET qty = qty - 10 WHERE id = 1
+
+statement error 23502 null value in column "name"
+UPDATE p SET name = NULL
+
+statement ok
+UPDATE p SET qty = qty + 1 WHERE id = 1
+
+# The failed UPDATE changed nothing.
+query ITI rowsort
+SELECT id, name, qty FROM p
+----
+1 apple 6
+2 pear NULL
+
+# Constraints are evaluated in name order: both CHECKs fail, the first by name is reported.
+statement ok
+CREATE TABLE ord (a int CONSTRAINT z_check CHECK (a > 0) CONSTRAINT a_check CHECK (a > 10))
+
+statement error 23514 "a_check"
+INSERT INTO ord VALUES (-5)
+
+# NOT NULL is checked before CHECK.
+statement ok
+CREATE TABLE nn (a int NOT NULL CHECK (a IS NOT NULL AND a > 0))
+
+statement error 23502
+INSERT INTO nn VALUES (NULL)
+
+# Multi-column table CHECK.
+statement ok
+CREATE TABLE rng (lo int, hi int, CHECK (lo <= hi))
+
+statement ok
+INSERT INTO rng VALUES (1, 2), (3, 3), (NULL, 1)
+
+statement error 23514 new row for relation "rng" violates check constraint "rng_check"
+INSERT INTO rng VALUES (5, 4)
+
+statement error 23514
+UPDATE rng SET hi = 0 WHERE lo = 1
+
+# DEFAULT expressions: constants, expressions, NULL, and coercion.
+statement ok
+CREATE TABLE defs (a int DEFAULT 1 + 2, b text DEFAULT 'x' || 'y', c varchar(2) DEFAULT 'ab', d bigint DEFAULT 5, e float8 DEFAULT 7, f bool DEFAULT NULL, g int)
+
+statement ok
+INSERT INTO defs DEFAULT VALUES
+
+query ITTIRBI
+SELECT * FROM defs
+----
+3 xy ab 5 7 NULL NULL
+
+# A default that does not fit the column fails at INSERT time.
+statement ok
+CREATE TABLE baddef (v varchar(2) DEFAULT 'abc')
+
+statement error 22001
+INSERT INTO baddef DEFAULT VALUES
+
+# UPDATE SET col = DEFAULT.
+statement ok
+UPDATE defs SET a = 100, b = DEFAULT, g = DEFAULT
+
+query ITI
+SELECT a, b, g FROM defs
+----
+100 xy NULL
+
+# PRIMARY KEY columns are NOT NULL in the catalog; uniqueness is M7.
+query TB rowsort
+SELECT a.attname, a.attnotnull FROM pg_attribute a, pg_class c WHERE c.oid = a.attrelid AND c.relname = 'p'
+----
+id t
+name t
+price f
+qty f
+
+query TT rowsort
+SELECT conname, contype FROM pg_constraint co JOIN pg_class c ON c.oid = co.conrelid WHERE c.relname = 'p'
+----
+p_id_not_null n
+p_name_not_null n
+p_pkey p
+p_price_check c
+p_qty_check c
+qty_small c
+
+statement ok
+CREATE TABLE pk2 (a int, b int, c int, PRIMARY KEY (a, b))
+
+statement error 23502 null value in column "b"
+INSERT INTO pk2 (a) VALUES (1)
+
+statement ok
+INSERT INTO pk2 (a, b) VALUES (1, 2)

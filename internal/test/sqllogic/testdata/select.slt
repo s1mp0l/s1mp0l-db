@@ -1,0 +1,458 @@
+# SELECT forms: target lists, WHERE, joins, ORDER BY, LIMIT, DISTINCT, set operations.
+
+statement ok
+CREATE TABLE emp (id int, name text, dept int, salary float8)
+
+statement ok
+CREATE TABLE dept (id int, title text)
+
+statement ok
+INSERT INTO emp VALUES (1, 'ann', 10, 100), (2, 'bob', 20, 80), (3, 'cid', 10, 120), (4, 'dan', NULL, 50), (5, 'eve', 30, NULL)
+
+statement ok
+INSERT INTO dept VALUES (10, 'eng'), (20, 'ops'), (40, 'hr')
+
+# SELECT without FROM.
+query IT colnames
+SELECT 1 AS one, 'x' || 'y'
+----
+one ?column?
+1 xy
+
+query I
+SELECT 1 WHERE false
+----
+
+statement error 42601 SELECT \* with no tables specified is not valid
+SELECT *
+
+# Star expansion in column order, qualified stars, column names.
+query ITIR colnames
+SELECT * FROM emp WHERE id = 1
+----
+id name dept salary
+1 ann 10 100
+
+query ITIRT colnames
+SELECT e.*, d.title FROM emp e, dept d WHERE e.dept = d.id AND e.id = 1
+----
+id name dept salary title
+1 ann 10 100 eng
+
+query IIT colnames
+SELECT d.*, e.id FROM emp AS e, dept AS d WHERE e.dept = d.id AND e.id = 2
+----
+id title id
+20 ops 2
+
+statement error 42P01 missing FROM-clause entry for table "x"
+SELECT x.* FROM emp
+
+statement error 42P01 missing FROM-clause entry for table "emp"
+SELECT emp.id FROM emp AS e
+
+statement error 42702 column reference "id" is ambiguous
+SELECT id FROM emp, dept
+
+statement error 42703 column "nope" does not exist
+SELECT nope FROM emp
+
+statement error 42703 column e.nope does not exist
+SELECT e.nope FROM emp e
+
+statement error 42712 table name "emp" specified more than once
+SELECT 1 FROM emp, emp
+
+statement ok
+SELECT 1 FROM emp, emp AS e2 LIMIT 1
+
+query I
+SELECT public.emp.id FROM public.emp WHERE public.emp.id = 3
+----
+3
+
+# Column aliases on tables.
+query IT colnames
+SELECT x, y FROM dept AS d(x, y) WHERE x = 20
+----
+x y
+20 ops
+
+statement error 42P10 table "d" has 2 columns available but 3 columns specified
+SELECT 1 FROM dept AS d(a, b, c)
+
+# WHERE with three-valued logic: NULL rows are filtered out.
+query T rowsort
+SELECT name FROM emp WHERE salary > 70
+----
+ann
+bob
+cid
+
+query T rowsort
+SELECT name FROM emp WHERE NOT (salary > 70)
+----
+dan
+
+query T rowsort
+SELECT name FROM emp WHERE salary IS NULL OR dept IS NULL
+----
+dan
+eve
+
+# ORDER BY: output names, ordinals, expressions, DESC, NULLS FIRST/LAST.
+query TR
+SELECT name, salary FROM emp ORDER BY salary
+----
+dan 50
+bob 80
+ann 100
+cid 120
+eve NULL
+
+query TR
+SELECT name, salary FROM emp ORDER BY salary DESC
+----
+eve NULL
+cid 120
+ann 100
+bob 80
+dan 50
+
+query TR
+SELECT name, salary FROM emp ORDER BY 2 NULLS FIRST
+----
+eve NULL
+dan 50
+bob 80
+ann 100
+cid 120
+
+query TR
+SELECT name, salary FROM emp ORDER BY salary DESC NULLS LAST
+----
+cid 120
+ann 100
+bob 80
+dan 50
+eve NULL
+
+query T
+SELECT name AS n FROM emp ORDER BY n DESC
+----
+eve
+dan
+cid
+bob
+ann
+
+# ORDER BY an expression not in the select list.
+query T
+SELECT name FROM emp ORDER BY id * -1
+----
+eve
+dan
+cid
+bob
+ann
+
+query TI
+SELECT name, dept FROM emp ORDER BY dept NULLS FIRST, name DESC
+----
+dan NULL
+cid 10
+ann 10
+bob 20
+eve 30
+
+statement error 42P10 ORDER BY position 3 is not in select list
+SELECT name, id FROM emp ORDER BY 3
+
+statement error 42703
+SELECT name FROM emp ORDER BY nope
+
+# LIMIT / OFFSET.
+query I
+SELECT id FROM emp ORDER BY id LIMIT 2
+----
+1
+2
+
+query I
+SELECT id FROM emp ORDER BY id LIMIT 2 OFFSET 3
+----
+4
+5
+
+query I
+SELECT id FROM emp ORDER BY id OFFSET 4
+----
+5
+
+query I
+SELECT id FROM emp ORDER BY id LIMIT ALL OFFSET 4
+----
+5
+
+query I
+SELECT id FROM emp ORDER BY id LIMIT NULL OFFSET 4
+----
+5
+
+query I
+SELECT id FROM emp ORDER BY id FETCH FIRST 1 ROW ONLY
+----
+1
+
+query I
+SELECT id FROM emp LIMIT 0
+----
+
+statement error 2201W LIMIT must not be negative
+SELECT id FROM emp LIMIT -1
+
+statement error 2201X OFFSET must not be negative
+SELECT id FROM emp OFFSET -1
+
+statement error 42804 argument of LIMIT must be type bigint, not type boolean
+SELECT id FROM emp LIMIT true
+
+statement error 42P10 argument of LIMIT must not contain variables
+SELECT id FROM emp LIMIT id
+
+# DISTINCT and DISTINCT ON.
+query I
+SELECT DISTINCT dept FROM emp ORDER BY dept
+----
+10
+20
+30
+NULL
+
+query I rowsort
+SELECT DISTINCT dept / 10 FROM emp WHERE dept IS NOT NULL
+----
+1
+2
+3
+
+statement error 42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list
+SELECT DISTINCT dept FROM emp ORDER BY id
+
+query IT
+SELECT DISTINCT ON (dept) dept, name FROM emp ORDER BY dept, salary DESC
+----
+10 cid
+20 bob
+30 eve
+NULL dan
+
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (dept) dept, name FROM emp ORDER BY name
+
+query BB rowsort
+SELECT DISTINCT NULL::bool, NULL::bool FROM emp
+----
+NULL NULL
+
+# Joins.
+query TT rowsort
+SELECT e.name, d.title FROM emp e JOIN dept d ON e.dept = d.id
+----
+ann eng
+bob ops
+cid eng
+
+query TT rowsort
+SELECT e.name, d.title FROM emp e INNER JOIN dept d ON e.dept = d.id AND d.title <> 'ops'
+----
+ann eng
+cid eng
+
+query TT rowsort
+SELECT e.name, d.title FROM emp e LEFT JOIN dept d ON e.dept = d.id
+----
+ann eng
+bob ops
+cid eng
+dan NULL
+eve NULL
+
+query TT rowsort
+SELECT e.name, d.title FROM emp e RIGHT OUTER JOIN dept d ON e.dept = d.id
+----
+ann eng
+bob ops
+cid eng
+NULL hr
+
+query ITITIR colnames
+SELECT * FROM dept d RIGHT JOIN emp e ON e.dept = d.id WHERE e.id > 3 ORDER BY e.id
+----
+id title id name dept salary
+NULL NULL 4 dan NULL 50
+NULL NULL 5 eve 30 NULL
+
+query I
+SELECT count FROM (SELECT 1 AS count FROM emp CROSS JOIN dept) s LIMIT 100 OFFSET 14
+----
+1
+
+query TT rowsort
+SELECT e.name, d.title FROM emp e, dept d WHERE e.dept = d.id AND e.salary > 100
+----
+cid eng
+
+# Three-way join, parenthesized join.
+query TTT rowsort
+SELECT a.name, b.name, d.title FROM emp a JOIN emp b ON a.dept = b.dept AND a.id < b.id JOIN dept d ON d.id = a.dept
+----
+ann cid eng
+
+query TT rowsort
+SELECT e.name, d.title FROM (emp e JOIN dept d ON e.dept = d.id) WHERE d.id = 20
+----
+bob ops
+
+statement error 42804 argument of JOIN/ON must be type boolean
+SELECT 1 FROM emp JOIN dept ON 1
+
+statement error 0A000
+SELECT 1 FROM emp JOIN dept USING (id)
+
+statement error 0A000
+SELECT 1 FROM emp NATURAL JOIN dept
+
+statement error 0A000
+SELECT 1 FROM emp FULL JOIN dept ON true
+
+# Subqueries in FROM.
+query IT
+SELECT s.x, s.y FROM (SELECT id * 2 AS x, name AS y FROM emp WHERE id < 3) AS s ORDER BY x
+----
+2 ann
+4 bob
+
+query II colnames
+SELECT * FROM (SELECT 1 AS a, 2 AS b) AS s(c)
+----
+c b
+1 2
+
+query IT rowsort
+SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS v(n, s)
+----
+1 a
+2 b
+
+query I
+SELECT a FROM (SELECT 7 AS a) sub
+----
+7
+
+# VALUES as a query.
+query IT colnames
+VALUES (1, 'one'), (2, 'two')
+----
+column1 column2
+1 one
+2 two
+
+query R
+VALUES (1), (2.5) ORDER BY 1 DESC
+----
+2.5
+1
+
+statement error 42804 VALUES types integer and text cannot be matched
+VALUES (1), ('a'::text)
+
+query T
+VALUES ('a'), (NULL) ORDER BY column1 LIMIT 1
+----
+a
+
+# Set operations.
+query I
+SELECT dept FROM emp WHERE dept IS NOT NULL UNION SELECT id FROM dept ORDER BY 1
+----
+10
+20
+30
+40
+
+query I
+SELECT dept FROM emp UNION ALL SELECT id FROM dept ORDER BY 1 NULLS FIRST LIMIT 4
+----
+NULL
+10
+10
+10
+
+query I
+SELECT dept FROM emp INTERSECT SELECT id FROM dept ORDER BY 1
+----
+10
+20
+
+query I
+SELECT id FROM dept EXCEPT SELECT dept FROM emp
+----
+40
+
+query I rowsort
+SELECT 1 UNION ALL SELECT 1 INTERSECT ALL SELECT 1
+----
+1
+1
+
+query I rowsort
+VALUES (1), (1), (1), (2) EXCEPT ALL VALUES (1), (2)
+----
+1
+1
+
+query I rowsort
+VALUES (1), (1), (2) INTERSECT ALL VALUES (1), (1), (1)
+----
+1
+1
+
+query R
+SELECT 1 UNION SELECT 2.5 ORDER BY 1
+----
+1
+2.5
+
+statement error 42601 each UNION query must have the same number of columns
+SELECT 1 UNION SELECT 1, 2
+
+statement error 42804 UNION types integer and text cannot be matched
+SELECT 1 UNION SELECT 'a'::text
+
+statement error 0A000
+SELECT 1 AS a UNION SELECT 2 ORDER BY a + 1
+
+# Aggregates and GROUP BY are milestone M8.
+statement error 0A000
+SELECT dept FROM emp GROUP BY dept
+
+statement error 0A000
+SELECT max(id) FROM emp
+
+# SELECT FOR UPDATE on one table.
+query I
+SELECT id FROM emp WHERE id < 3 ORDER BY id FOR UPDATE
+----
+1
+2
+
+statement error 0A000
+SELECT 1 FROM emp, dept FOR UPDATE
+
+statement error 0A000
+SELECT id FROM emp FOR SHARE
+
+# Zero-column results.
+statement ok
+SELECT FROM emp WHERE id = 1
