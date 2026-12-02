@@ -39,6 +39,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -393,6 +394,25 @@ func (m *Manager) listSegments(rel RelFileID, fork Fork) ([]segKey, error) {
 		keys = append(keys, k)
 	}
 	return keys, nil
+}
+
+// ListRels returns the ids of all relations with at least one file in the
+// directory, in ascending order (for orphan-file cleanup at startup).
+func (m *Manager) ListRels() ([]RelFileID, error) {
+	names, err := m.fs.List(m.dir)
+	if err != nil {
+		return nil, fmt.Errorf("smgr: list %s: %w", m.dir, err)
+	}
+	seen := map[RelFileID]bool{}
+	var rels []RelFileID
+	for _, n := range names {
+		if k, ok := parseSegName(n); ok && !seen[k.rel] {
+			seen[k.rel] = true
+			rels = append(rels, k.rel)
+		}
+	}
+	slices.Sort(rels)
+	return rels, nil
 }
 
 // Unlink removes all forks and segments of rel. Pending sync requests for

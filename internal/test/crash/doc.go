@@ -7,6 +7,11 @@
 // change and nothing torn; the bank-transfer tests (bank_test.go) run
 // concurrent transactions through package access/table and check that
 // the total balance is invariant and no transaction is partially present.
+// The catalog tests (catalog_test.go, milestone M5) run concurrent CREATE
+// TABLE / INSERT / DROP TABLE transactions through package catalog and
+// crash during them and during bootstrap; after recovery the catalog
+// matches exactly the committed DDL and data, and the relation files match
+// the catalog (no orphans, no table without its file).
 //
 // The package lives outside heap and xlog because it needs both (heap
 // imports xlog). It contains no non-test code.

@@ -12,6 +12,7 @@ import (
 	"github.com/s1mp0l/s1mp0l-db/internal/access/tuple"
 	"github.com/s1mp0l/s1mp0l-db/internal/errs"
 	"github.com/s1mp0l/s1mp0l-db/internal/lock"
+	"github.com/s1mp0l/s1mp0l-db/internal/storage/smgr"
 	"github.com/s1mp0l/s1mp0l-db/internal/txn/clog"
 	"github.com/s1mp0l/s1mp0l-db/internal/wal"
 	"github.com/s1mp0l/s1mp0l-db/internal/xlog"
@@ -99,6 +100,16 @@ type Txn struct {
 
 	failCause error                 // why the transaction is InError
 	locks     map[heldLock]struct{} // locks taken by LockOnce
+
+	pendingDrops []pendingDrop          // relation files to drop at commit/abort
+	onEnd        []func(committed bool) // OnEnd callbacks
+}
+
+// pendingDrop is a relation file to drop when the transaction ends
+// (PostgreSQL's PendingRelDelete).
+type pendingDrop struct {
+	rel      smgr.RelFileID
+	atCommit bool // drop at commit (DROP TABLE); otherwise at abort (CREATE)
 }
 
 type heldLock struct {
@@ -205,11 +216,72 @@ func (t *Txn) Snapshot() (*Snapshot, error) {
 	return s, nil
 }
 
-func (t *Txn) xactRecord(info uint8) *wal.Record {
-	return &wal.Record{RM: xlog.RMXact, Info: info, XID: t.XID(), Data: u64(uint64(time.Now().UnixNano()))}
+// CatalogSnapshot returns a new MVCC snapshot for reading system catalogs
+// (PostgreSQL's GetCatalogSnapshot): unlike Snapshot it is taken afresh on
+// every call at every isolation level, so that catalog lookups see the
+// latest committed DDL (after taking the lock on the object, which waits
+// for a concurrent DDL transaction to end) plus the transaction's own
+// changes from earlier commands. It does not advance the transaction's
+// xmin.
+func (t *Txn) CatalogSnapshot() (*Snapshot, error) {
+	if err := t.Usable(); err != nil {
+		return nil, err
+	}
+	s := t.m.takeSnapshot(t, false)
+	s.CurXID = t.XID()
+	s.CurCID = t.cid
+	return s, nil
 }
 
-// end removes t from the running and active sets and releases its locks.
+// DropRelOnCommit schedules the files of relation rel to be dropped when
+// the transaction commits (DROP TABLE; PostgreSQL's RelationDropStorage).
+// The relation ids are listed in the commit record, whose redo drops them
+// again, and the files are unlinked after the commit is durable, before
+// the transaction's locks are released. Nothing happens on abort. The
+// transaction must have an XID by commit time.
+func (t *Txn) DropRelOnCommit(rel smgr.RelFileID) {
+	t.pendingDrops = append(t.pendingDrops, pendingDrop{rel: rel, atCommit: true})
+}
+
+// DropRelOnAbort schedules the files of relation rel, created by the
+// transaction, to be dropped if it aborts (CREATE TABLE; PostgreSQL's
+// RelationCreateStorage). The relation ids are listed in the abort record,
+// whose redo drops them again. A crash before the abort record is written
+// leaves the file orphaned (as in PostgreSQL); the catalog removes orphans
+// at startup.
+func (t *Txn) DropRelOnAbort(rel smgr.RelFileID) {
+	t.pendingDrops = append(t.pendingDrops, pendingDrop{rel: rel, atCommit: false})
+}
+
+// pendingRels returns the relation files to drop at commit or abort.
+func (t *Txn) pendingRels(commit bool) []smgr.RelFileID {
+	var rels []smgr.RelFileID
+	seen := map[smgr.RelFileID]bool{}
+	for _, p := range t.pendingDrops {
+		// A relation created and dropped by the transaction is in
+		// both lists: it goes either way.
+		if p.atCommit == commit && !seen[p.rel] {
+			seen[p.rel] = true
+			rels = append(rels, p.rel)
+		}
+	}
+	return rels
+}
+
+// OnEnd registers f to be called when the transaction commits or aborts,
+// after the outcome is durable (commit) or recorded (abort), before its
+// pending relation files are dropped and its locks released. Callbacks run
+// in registration order; they are used to invalidate caches (e.g. the
+// catalog's relation cache). They are not called if a commit fails.
+func (t *Txn) OnEnd(f func(committed bool)) { t.onEnd = append(t.onEnd, f) }
+
+func (t *Txn) xactRecord(info uint8, rels []smgr.RelFileID) *wal.Record {
+	return &wal.Record{RM: xlog.RMXact, Info: info, XID: t.XID(), Data: EncodeXactData(uint64(time.Now().UnixNano()), rels)}
+}
+
+// end removes t from the running and active sets, runs the OnEnd
+// callbacks, drops the pending relation files of outcome s (PostgreSQL's
+// smgrDoPendingDeletes) and releases its locks.
 func (t *Txn) end(s State) {
 	m := t.m
 	m.procMu.Lock()
@@ -220,6 +292,19 @@ func (t *Txn) end(s State) {
 	t.xmin = 0
 	m.procMu.Unlock()
 	t.state = s
+	committed := s == Committed
+	for _, f := range t.onEnd {
+		f(committed)
+	}
+	t.onEnd = nil
+	if rels := t.pendingRels(committed); len(rels) > 0 {
+		// The outcome is decided (and, for a commit, durable). A failure
+		// leaves an orphaned file, which is harmless (relation file ids
+		// are never reused) and removed by the catalog at the next
+		// startup; redo of the commit/abort record also drops it.
+		_ = DropRelFiles(m.e.Pool(), m.e.Smgr(), rels)
+	}
+	t.pendingDrops = nil
 	t.locks = nil
 	m.locks.ReleaseAll(t.owner)
 }
@@ -288,7 +373,9 @@ func (t *Txn) LockOnce(ctx context.Context, tag lock.Tag, mode lock.Mode) error 
 //     commits share flushes);
 //  3. the XID leaves the running set — only now can anyone treat it as
 //     committed, so a commit observed by another transaction is durable;
-//  4. all locks are released.
+//  4. OnEnd callbacks run, the relation files scheduled with
+//     DropRelOnCommit are unlinked (they are also listed in the commit
+//     record, whose redo unlinks them) and all locks are released.
 //
 // A transaction that is InError is aborted instead, and an error coded
 // errs.TransactionRollback wrapping ErrRolledBack is returned.
@@ -309,6 +396,13 @@ func (t *Txn) Commit() error {
 		return ErrNotActive
 	}
 	xid := t.XID()
+	if xid == InvalidXID && len(t.pendingRels(true)) > 0 {
+		// The drop must be WAL-logged in a commit record.
+		var err error
+		if xid, err = t.AssignXID(); err != nil {
+			return err
+		}
+	}
 	if xid == InvalidXID {
 		t.end(Committed)
 		return nil
@@ -316,7 +410,7 @@ func (t *Txn) Commit() error {
 	if err := t.m.Err(); err != nil {
 		return err
 	}
-	end, err := t.m.clog.SetStatus(xid, clog.Committed, t.xactRecord(InfoCommit))
+	end, err := t.m.clog.SetStatus(xid, clog.Committed, t.xactRecord(InfoCommit, t.pendingRels(true)))
 	if err != nil {
 		return fmt.Errorf("txn: commit of xid %d: %w", xid, err)
 	}
@@ -331,8 +425,9 @@ func (t *Txn) Commit() error {
 // Abort aborts the transaction (PostgreSQL's RecordTransactionAbort and
 // AbortTransaction): if it has an XID, an abort record setting the
 // commit-log status is inserted (not flushed: a crash has the same
-// effect), then the transaction leaves the running set and releases its
-// locks. Errors writing the abort record are returned, but the
+// effect; it lists the relation files scheduled with DropRelOnAbort),
+// then the transaction leaves the running set, OnEnd callbacks run, those
+// files are unlinked and its locks are released. Errors writing the abort record are returned, but the
 // transaction is aborted anyway (a finished transaction without a commit
 // is aborted).
 func (t *Txn) Abort() error {
@@ -341,7 +436,7 @@ func (t *Txn) Abort() error {
 	}
 	var err error
 	if xid := t.XID(); xid != InvalidXID && t.m.Err() == nil {
-		if _, e := t.m.clog.SetStatus(xid, clog.Aborted, t.xactRecord(InfoAbort)); e != nil {
+		if _, e := t.m.clog.SetStatus(xid, clog.Aborted, t.xactRecord(InfoAbort, t.pendingRels(false))); e != nil {
 			err = fmt.Errorf("txn: abort of xid %d: %w", xid, e)
 		}
 	}

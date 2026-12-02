@@ -33,6 +33,28 @@ const (
 	QueryCanceled Code = "57014"
 	// InternalError is the code of errors without a more specific one.
 	InternalError Code = "XX000"
+
+	// Class 00: successful completion (the code of most NOTICEs).
+	SuccessfulCompletion Code = "00000"
+	// Class 0A: feature not supported.
+	FeatureNotSupported Code = "0A000"
+	// Class 22: data exception.
+	InvalidParameterValue Code = "22023"
+	// Class 3F: invalid schema name.
+	InvalidSchemaName Code = "3F000"
+	// Class 42: syntax error or access rule violation.
+	SyntaxError            Code = "42601"
+	InsufficientPrivilege  Code = "42501"
+	UndefinedColumn        Code = "42703"
+	UndefinedTable         Code = "42P01"
+	UndefinedObject        Code = "42704"
+	DuplicateColumn        Code = "42701"
+	DuplicateTable         Code = "42P07"
+	DuplicateObject        Code = "42710"
+	InvalidColumnReference Code = "42P10"
+	InvalidTableDefinition Code = "42P16"
+	// Class 54: program limit exceeded.
+	TooManyColumns Code = "54011"
 )
 
 // Error is an error with a SQLSTATE code.
