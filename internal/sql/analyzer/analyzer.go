@@ -18,6 +18,10 @@
 // WHERE; RETURNING. Not supported (0A000): GROUP BY, HAVING, aggregates,
 // subquery expressions, LATERAL, FULL/NATURAL/USING joins, UPDATE ...
 // FROM, DELETE ... USING, FOR SHARE.
+//
+// The only planning decision is the choice of index scans for single-table
+// scans (SELECT, UPDATE, DELETE, FOR UPDATE) with usable WHERE conditions;
+// see index.go.
 package analyzer
 
 import (
@@ -492,7 +496,8 @@ func (a *Analyzer) update(s *ast.UpdateStmt) (plan.Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &plan.Update{Table: d, Where: where, Set: set, Checks: checks, Returning: ret, RetCols: retCols}, nil
+	is := chooseIndexScan(d, refname, tableColumns(d), where)
+	return &plan.Update{Table: d, Scan: is, Where: where, Set: set, Checks: checks, Returning: ret, RetCols: retCols}, nil
 }
 
 func (a *Analyzer) delete(s *ast.DeleteStmt) (plan.Node, error) {
@@ -521,7 +526,8 @@ func (a *Analyzer) delete(s *ast.DeleteStmt) (plan.Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &plan.Delete{Table: d, Where: where, Returning: ret, RetCols: retCols}, nil
+	is := chooseIndexScan(d, refname, tableColumns(d), where)
+	return &plan.Delete{Table: d, Scan: is, Where: where, Returning: ret, RetCols: retCols}, nil
 }
 
 // ---------------------------------------------------------------------------

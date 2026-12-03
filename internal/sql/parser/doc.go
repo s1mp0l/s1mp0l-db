@@ -10,6 +10,9 @@ package parser
 //	                                        | PRIMARY KEY | UNIQUE }
 //	    table_constraint: [CONSTRAINT name] { CHECK (expr) [NO INHERIT] | PRIMARY KEY (cols) | UNIQUE (cols) }
 //	DROP TABLE [IF EXISTS] name [, ...] [CASCADE | RESTRICT]
+//	CREATE [UNIQUE] INDEX [CONCURRENTLY] [[IF NOT EXISTS] name] ON [ONLY] table [USING method]
+//	    ( {column | (expr) | func(...)} [ASC | DESC] [NULLS {FIRST | LAST}] [, ...] )
+//	DROP INDEX [CONCURRENTLY] [IF EXISTS] name [, ...] [CASCADE | RESTRICT]
 //	INSERT INTO name [AS alias] [(cols)] { VALUES (...) [, ...] | query | DEFAULT VALUES } [RETURNING targets]
 //	UPDATE name [[AS] alias] SET col = {expr | DEFAULT} [, ...] [FROM from_list] [WHERE expr] [RETURNING targets]
 //	DELETE FROM name [[AS] alias] [USING from_list] [WHERE expr] [RETURNING targets]
@@ -91,4 +94,5 @@ package parser
 // AT TIME ZONE, array and row constructors, subscripts, op ANY (array),
 // B'..'/X'..'/U&'..' literals, functions in FROM, ON CONFLICT, WHERE
 // CURRENT OF, REFERENCES/FOREIGN KEY, EXCLUDE, GENERATED, TEMP/UNLOGGED
-// tables, and all other statements (ALTER, CREATE INDEX, TRUNCATE, ...).
+// tables, INCLUDE / WHERE / WITH / TABLESPACE / COLLATE / operator classes in
+// CREATE INDEX, and all other statements (ALTER, TRUNCATE, ...).

@@ -1,9 +1,9 @@
 // Package catalog implements the system catalogs (PostgreSQL's catalog/
 // directory, relcache and namespace lookup) and transactional DDL: CREATE
-// TABLE and DROP TABLE with NOT NULL, CHECK and DEFAULT, plus recorded
-// PRIMARY KEY / UNIQUE constraints. Open is the "open the database" entry
-// point: it opens (or recovers) the cluster with txn.Open and bootstraps
-// the catalogs on first use.
+// TABLE and DROP TABLE with NOT NULL, CHECK, DEFAULT, PRIMARY KEY and
+// UNIQUE, and CREATE INDEX / DROP INDEX (B+tree indexes, package btree).
+// Open is the "open the database" entry point: it opens (or recovers) the
+// cluster with txn.Open and bootstraps the catalogs on first use.
 //
 // # Catalogs
 //
@@ -18,12 +18,15 @@
 //	               attnotnull, atthasdef, attisdropped)                                    1249
 //	pg_type       (oid, typname, typnamespace, typlen, typbyval, typtype, typcategory)     1247
 //	pg_attrdef    (oid, adrelid, adnum, adbin)                                             2604
-//	pg_constraint (oid, conname, connamespace, contype, conrelid, conkey, conbin)          2606
+//	pg_constraint (oid, conname, connamespace, contype, conrelid, conindid, conkey, conbin) 2606
+//	pg_index      (indexrelid, indrelid, indnatts, indisunique, indisprimary, indkey,
+//	               indoption)                                                               2610
 //	pg_database   (oid, datname)                                                           1262: postgres 5
 //
 // Column types are limited to those of package types: OIDs are int8,
 // "char" and name columns are text, int2 is int4, conkey (int2[] in
-// PostgreSQL) is its text form "{1,2}". adbin and conbin hold the
+// PostgreSQL) is its text form "{1,2}", indkey and indoption (int2vector)
+// their text form "1 2" (indoption bits: 1 DESC, 2 NULLS FIRST). adbin and conbin hold the
 // expression as SQL text (ast.String; PostgreSQL's pg_get_expr form) and
 // are parsed back with parser.ParseExpr. pg_type has the types of package
 // types with their real OIDs (bool 16, int8 20, int4 23, text 25, float8
@@ -51,7 +54,7 @@
 // CREATE changed what it denotes while the lock was awaited, it starts
 // over (PostgreSQL's RangeVarGetRelidExtended). Unqualified names search
 // pg_catalog, then public. There is no descriptor cache: each lookup scans
-// the catalogs (no indexes until M7), which is always consistent with
+// the catalogs (the catalogs themselves have no indexes), which is always consistent with
 // concurrent DDL. Heap relation handles are cached per relation file and
 // evicted when a DROP commits or a CREATE aborts.
 //
@@ -72,6 +75,26 @@
 // the mutex, through the lock manager, so deadlocks are detected) and
 // check again. So a concurrent CREATE of the same name fails with 42P07
 // after the first commits and succeeds if it aborts.
+//
+// # Indexes
+//
+// An index is a pg_class row (relkind 'i', in its table's namespace, so
+// index and table names share the name check of CREATE TABLE) plus a
+// pg_index row; its relation file id is its OID, like a table's. TableDesc
+// lists a table's indexes (IndexDesc, ordered by OID) and OpenTable returns
+// a table.Table that maintains them on INSERT and UPDATE (B+tree handles
+// are cached per relation file). PRIMARY KEY and UNIQUE constraints get a
+// unique index named after the constraint (pg_constraint.conindid), built
+// by CreateTable; generated names follow PostgreSQL (<table>_pkey,
+// <table>_<cols>_key, <table>_<cols>_idx, with 1, 2, ... appended while
+// the name is taken). CreateIndex builds an index under a Share lock on
+// the table (see there for which tuples are indexed and how CREATE UNIQUE
+// INDEX checks existing rows), DropIndex takes AccessExclusive on the
+// table, DropTable drops the table's indexes; files of created and dropped
+// indexes are handled like those of tables (below). A relation name that
+// denotes an index is rejected where a table is expected (42809).
+// VerifyIndexes / VerifyTableIndexes are an amcheck-like consistency
+// check of indexes against their tables.
 //
 // # Relation files, abort, commit and crashes
 //

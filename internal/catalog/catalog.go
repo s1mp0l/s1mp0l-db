@@ -7,6 +7,7 @@ import (
 	"io"
 	"sync"
 
+	"github.com/s1mp0l/s1mp0l-db/internal/access/btree"
 	"github.com/s1mp0l/s1mp0l-db/internal/access/heap"
 	"github.com/s1mp0l/s1mp0l-db/internal/access/table"
 	"github.com/s1mp0l/s1mp0l-db/internal/access/tuple"
@@ -44,6 +45,7 @@ type Catalog struct {
 
 	relMu sync.Mutex
 	rels  map[smgr.RelFileID]*heap.Relation // relation cache
+	idxs  map[smgr.RelFileID]*btree.Index   // index cache (also under relMu)
 }
 
 // catRel is an open system catalog.
@@ -67,7 +69,8 @@ func Open(fsys vfs.FS, dir string, opts Options) (*Catalog, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Catalog{m: m, e: m.Engine(), cats: map[uint32]*catRel{}, rels: map[smgr.RelFileID]*heap.Relation{}}
+	c := &Catalog{m: m, e: m.Engine(), cats: map[uint32]*catRel{}, rels: map[smgr.RelFileID]*heap.Relation{},
+		idxs: map[smgr.RelFileID]*btree.Index{}}
 	if err := c.open(opts); err != nil {
 		m.Close()
 		return nil, err
@@ -196,7 +199,7 @@ func (c *Catalog) bootstrap() error {
 		}
 	}
 	for _, d := range catDefs {
-		if err := insert(PgClassOID, classValues(d.oid, d.name, PgCatalogNamespace, d.oid, len(d.cols), 0)...); err != nil {
+		if err := insert(PgClassOID, classValues(d.oid, d.name, PgCatalogNamespace, RelKindTable, d.oid, len(d.cols), 0)...); err != nil {
 			return err
 		}
 		for i, col := range d.cols {
@@ -271,18 +274,30 @@ func (c *Catalog) relation(rf smgr.RelFileID, desc *tuple.Desc) (*heap.Relation,
 func (c *Catalog) evict(rf smgr.RelFileID) {
 	c.relMu.Lock()
 	delete(c.rels, rf)
+	delete(c.idxs, rf)
 	c.relMu.Unlock()
 }
 
 // OpenTable returns the transactional table for a descriptor obtained in
 // the current transaction (LookupTable, CreateTable). The heap relation is
-// cached per relation file.
+// cached per relation file. The table maintains the descriptor's indexes
+// (whose B+trees are cached per relation file as well).
 func (c *Catalog) OpenTable(d *TableDesc) (*table.Table, error) {
 	rel, err := c.relation(d.RelFileNode, d.TupleDesc())
 	if err != nil {
 		return nil, errs.Wrap(errs.InternalError, err, "could not open relation %q", d.Name)
 	}
-	return table.New(c.m, rel, DatabaseOID, d.OID), nil
+	t := table.New(c.m, rel, DatabaseOID, d.OID)
+	if len(d.Indexes) == 0 {
+		return t, nil
+	}
+	ixs := make([]*table.Index, len(d.Indexes))
+	for i := range d.Indexes {
+		if ixs[i], err = c.tableIndex(d, &d.Indexes[i]); err != nil {
+			return nil, err
+		}
+	}
+	return t.WithIndexes(ixs), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -349,8 +364,8 @@ func textOrNull(s string, ok bool) types.Datum {
 	return types.NewText(s)
 }
 
-func classValues(oid uint32, name string, ns, relfile uint32, natts, nchecks int) []types.Datum {
-	return []types.Datum{oidDatum(oid), types.NewText(name), oidDatum(ns), types.NewText(RelKindTable),
+func classValues(oid uint32, name string, ns uint32, kind string, relfile uint32, natts, nchecks int) []types.Datum {
+	return []types.Datum{oidDatum(oid), types.NewText(name), oidDatum(ns), types.NewText(kind),
 		oidDatum(relfile), types.NewInt4(int32(natts)), types.NewInt4(int32(nchecks))}
 }
 

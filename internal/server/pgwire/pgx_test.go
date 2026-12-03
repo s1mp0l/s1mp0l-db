@@ -716,7 +716,7 @@ func TestDeadlockSurfaced(t *testing.T) {
 		_, err := txA.Exec(ctx, "UPDATE dl SET v = 1 WHERE id = 2")
 		errA <- err
 	}()
-	time.Sleep(50 * time.Millisecond)
+	ts.waitLockWaiters(1) // A waits for the row lock of B
 	_, errB := txB.Exec(ctx, "UPDATE dl SET v = 2 WHERE id = 1")
 	ea := <-errA
 	// Exactly one of them is the deadlock victim.
@@ -755,10 +755,19 @@ func TestCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, mode := range []pgx.QueryExecMode{pgx.QueryExecModeSimpleProtocol, pgx.QueryExecModeCacheStatement} {
-		cctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		// Cancel once the UPDATE is really waiting for the row lock (a
+		// fixed deadline could fire before the statement reached the
+		// server, and the cancel request would find nothing to cancel).
+		cctx, cancel := context.WithCancel(ctx)
+		errc := make(chan error, 1)
+		go func() {
+			_, err := waiter.Exec(cctx, "UPDATE lk SET id = $1", mode, 3)
+			errc <- err
+		}()
+		ts.waitLockWaiters(1)
 		start := time.Now()
-		_, err = waiter.Exec(cctx, "UPDATE lk SET id = $1", mode, 3)
 		cancel()
+		err = <-errc
 		if pe := pgErr(err); pe == nil || pe.Code != "57014" || pe.Message != "canceling statement due to user request" {
 			t.Fatalf("%s: err %v", mode, err)
 		}
@@ -853,7 +862,7 @@ func TestShutdownCancelsRunningStatement(t *testing.T) {
 		_, err := waiter.Exec(ctx, "UPDATE sd SET id = 3")
 		errc <- err
 	}()
-	time.Sleep(100 * time.Millisecond)
+	ts.waitLockWaiters(1) // the waiter is blocked on the row lock
 	ts.stop()
 	wantCode(t, <-errc, "57P01")
 	if !waiter.IsClosed() {
@@ -863,5 +872,55 @@ func TestShutdownCancelsRunningStatement(t *testing.T) {
 	var id int
 	if err := ts.connect("").QueryRow(ctx, "SELECT id FROM sd").Scan(&id); err != nil || id != 1 {
 		t.Fatal(id, err)
+	}
+}
+
+func TestUniqueViolation(t *testing.T) {
+	ts := startServer(t, pgwire.Config{})
+	ctx := context.Background()
+	for i, mode := range []pgx.QueryExecMode{pgx.QueryExecModeCacheStatement, pgx.QueryExecModeSimpleProtocol} {
+		c := ts.connect("", mode)
+		tbl := fmt.Sprintf("uv%d", i)
+		if _, err := c.Exec(ctx, "CREATE TABLE "+tbl+" (id int PRIMARY KEY, name text, a int, b text, UNIQUE (a, b))"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Exec(ctx, "INSERT INTO "+tbl+" VALUES ($1, $2, $3, $4)", 1, "one", 7, "x"); err != nil {
+			t.Fatal(err)
+		}
+		_, err := c.Exec(ctx, "INSERT INTO "+tbl+" VALUES ($1, $2, $3, $4)", 1, "uno", 8, "y")
+		pe := wantCode(t, err, "23505")
+		if pe.Message != `duplicate key value violates unique constraint "`+tbl+`_pkey"` || pe.Detail != "Key (id)=(1) already exists." {
+			t.Errorf("%q / %q", pe.Message, pe.Detail)
+		}
+		_, err = c.Exec(ctx, "UPDATE "+tbl+" SET id = 2, a = $1, b = $2", 7, "x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.Exec(ctx, "INSERT INTO "+tbl+" VALUES (3, 'three', 7, 'x')")
+		pe = wantCode(t, err, "23505")
+		if pe.Message != `duplicate key value violates unique constraint "`+tbl+`_a_b_key"` || pe.Detail != "Key (a, b)=(7, x) already exists." {
+			t.Errorf("%q / %q", pe.Message, pe.Detail)
+		}
+		// Point lookups with parameters go through the index.
+		var name string
+		if err := c.QueryRow(ctx, "SELECT name FROM "+tbl+" WHERE id = $1", 2).Scan(&name); err != nil || name != "one" {
+			t.Fatal(name, err)
+		}
+		rows, err := c.Query(ctx, "EXPLAIN SELECT name FROM "+tbl+" WHERE id = 2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(plan, "\n"), "Index Scan using "+tbl+"_pkey on "+tbl) {
+			t.Errorf("plan %q", plan)
+		}
+		_, err = c.Exec(ctx, "DROP INDEX "+tbl+"_pkey")
+		pe = wantCode(t, err, "2BP01")
+		if pe.Hint != "You can drop constraint "+tbl+"_pkey on table "+tbl+" instead." {
+			t.Errorf("hint %q", pe.Hint)
+		}
 	}
 }

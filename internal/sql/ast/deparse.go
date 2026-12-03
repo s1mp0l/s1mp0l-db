@@ -106,6 +106,63 @@ func (p *printer) stmt(n Stmt) {
 			p.constraint(c)
 		}
 		p.s(")")
+	case *CreateIndexStmt:
+		p.s("CREATE ")
+		if n.Unique {
+			p.s("UNIQUE ")
+		}
+		p.s("INDEX ")
+		if n.Concurrently {
+			p.s("CONCURRENTLY ")
+		}
+		if n.IfNotExists {
+			p.s("IF NOT EXISTS ")
+		}
+		if n.Name != "" {
+			p.ident(n.Name)
+			p.s(" ")
+		}
+		p.s("ON ")
+		p.qname(n.Table)
+		if n.Method != "" {
+			p.s(" USING ")
+			p.ident(n.Method)
+		}
+		p.s(" (")
+		for i, c := range n.Columns {
+			if i > 0 {
+				p.s(", ")
+			}
+			if c.Expr != nil {
+				p.s("(")
+				p.expr(c.Expr)
+				p.s(")")
+			} else {
+				p.ident(c.Column)
+			}
+			p.sortOptions(c.Dir, c.Nulls)
+		}
+		p.s(")")
+	case *DropIndexStmt:
+		p.s("DROP INDEX ")
+		if n.Concurrently {
+			p.s("CONCURRENTLY ")
+		}
+		if n.IfExists {
+			p.s("IF EXISTS ")
+		}
+		for i, t := range n.Indexes {
+			if i > 0 {
+				p.s(", ")
+			}
+			p.qname(t)
+		}
+		switch n.Behavior {
+		case DropCascade:
+			p.s(" CASCADE")
+		case DropRestrict:
+			p.s(" RESTRICT")
+		}
 	case *DropTableStmt:
 		p.s("DROP TABLE ")
 		if n.IfExists {
@@ -499,13 +556,17 @@ func (p *printer) tail(t *QueryTail) {
 
 func (p *printer) orderItem(o *OrderItem) {
 	p.expr(o.Expr)
-	switch o.Dir {
+	p.sortOptions(o.Dir, o.Nulls)
+}
+
+func (p *printer) sortOptions(dir SortDir, nulls NullsOrder) {
+	switch dir {
 	case SortAsc:
 		p.s(" ASC")
 	case SortDesc:
 		p.s(" DESC")
 	}
-	switch o.Nulls {
+	switch nulls {
 	case NullsFirst:
 		p.s(" NULLS FIRST")
 	case NullsLast:

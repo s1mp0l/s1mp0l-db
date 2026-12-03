@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/s1mp0l/s1mp0l-db/internal/access/btree"
 	"github.com/s1mp0l/s1mp0l-db/internal/access/heap"
 	"github.com/s1mp0l/s1mp0l-db/internal/lock"
 	"github.com/s1mp0l/s1mp0l-db/internal/storage/vfs"
@@ -138,9 +139,10 @@ type Options struct {
 }
 
 // Open opens (creating or crash-recovering) the database cluster in dir:
-// it registers the heap, xact and clog resource managers, opens the xlog
-// engine (which replays the WAL if needed) and returns a ready transaction
-// manager. Close the manager (which closes the engine) at shutdown.
+// it registers the heap, btree, xact and clog resource managers, opens the
+// xlog engine (which replays the WAL if needed) and returns a ready
+// transaction manager. Close the manager (which closes the engine) at
+// shutdown.
 func Open(fsys vfs.FS, dir string, opts Options) (*Manager, error) {
 	reg := opts.Engine.Registry
 	if reg == nil {
@@ -149,6 +151,11 @@ func Open(fsys vfs.FS, dir string, opts Options) (*Manager, error) {
 	}
 	if reg.Lookup(xlog.RMHeap) == nil {
 		if err := heap.RegisterRM(reg); err != nil {
+			return nil, err
+		}
+	}
+	if reg.Lookup(xlog.RMBtree) == nil {
+		if err := btree.RegisterRM(reg); err != nil {
 			return nil, err
 		}
 	}

@@ -293,16 +293,25 @@ func TestWaitForXact(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() { done <- m.WaitForXact(context.Background(), t2, x1) }()
-	select {
-	case err := <-done:
-		t.Fatalf("WaitForXact returned before commit: %v", err)
-	case <-time.After(30 * time.Millisecond):
+	// Wait until t2 is really waiting (not a fixed sleep).
+	locks := m.Locks().(*lock.Manager)
+	deadline := time.Now().Add(30 * time.Second)
+	for len(locks.WaitsFor(t2.Owner())) == 0 {
+		select {
+		case err := <-done:
+			t.Fatalf("WaitForXact returned before commit: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("WaitForXact did not wait:\n%s", locks.Dump())
+		}
+		time.Sleep(time.Millisecond)
 	}
 	must(t, t1.Commit())
 	select {
 	case err := <-done:
 		must(t, err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("WaitForXact did not return after commit")
 	}
 

@@ -194,6 +194,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		conns = append(conns, c)
 	}
 	s.mu.Unlock()
+	// Mark every connection terminating before canceling s.ctx (the
+	// parent of all statement contexts): otherwise a canceled statement
+	// could be reported as an ERROR 57014 (as for a cancel request) before
+	// terminate sets the flag, instead of the FATAL 57P01.
+	for _, c := range conns {
+		c.terminating.Store(true)
+	}
 	s.cancel()
 	for _, c := range conns {
 		c.terminate()

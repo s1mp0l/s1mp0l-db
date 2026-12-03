@@ -13,6 +13,7 @@ import (
 	"github.com/s1mp0l/s1mp0l-db/internal/access/table"
 	"github.com/s1mp0l/s1mp0l-db/internal/access/tuple"
 	"github.com/s1mp0l/s1mp0l-db/internal/errs"
+	"github.com/s1mp0l/s1mp0l-db/internal/lock"
 	"github.com/s1mp0l/s1mp0l-db/internal/sql/ast"
 	"github.com/s1mp0l/s1mp0l-db/internal/sql/parser"
 	"github.com/s1mp0l/s1mp0l-db/internal/storage/smgr"
@@ -119,7 +120,7 @@ func TestBootstrapAndReopen(t *testing.T) {
 		}
 		names = append(names, ti.Name)
 	}
-	want := []string{"pg_attrdef", "pg_attribute", "pg_class", "pg_constraint", "pg_database", "pg_namespace", "pg_type"}
+	want := []string{"pg_attrdef", "pg_attribute", "pg_class", "pg_constraint", "pg_database", "pg_index", "pg_namespace", "pg_type"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("catalogs %v, want %v", names, want)
 	}
@@ -557,11 +558,7 @@ func TestConcurrentCreateSameName(t *testing.T) {
 				_, _, err := createSQL(c, t2, "CREATE TABLE s (b int)")
 				done <- err
 			}()
-			select {
-			case err := <-done:
-				t.Fatalf("second CREATE did not wait: %v", err)
-			case <-time.After(50 * time.Millisecond):
-			}
+			waitBlocked(t, c, t2, done)
 			if commitFirst {
 				must(t, t1.Commit())
 				wantCode(t, <-done, errs.DuplicateTable)
@@ -658,11 +655,7 @@ func TestDropWaitsForReaders(t *testing.T) {
 		_, err := c.DropTable(ctx, dropper, "", "w", false)
 		done <- err
 	}()
-	select {
-	case err := <-done:
-		t.Fatalf("DROP did not wait for the reader: %v", err)
-	case <-time.After(50 * time.Millisecond):
-	}
+	waitBlocked(t, c, dropper, done)
 	tbl, err := c.OpenTable(d)
 	must(t, err)
 	scanAll(t, tbl, reader)
@@ -676,11 +669,7 @@ func TestDropWaitsForReaders(t *testing.T) {
 		_, err := c.LookupTable(ctx, looker, "", "w")
 		lk <- err
 	}()
-	select {
-	case err := <-lk:
-		t.Fatalf("lookup did not wait for the dropper: %v", err)
-	case <-time.After(50 * time.Millisecond):
-	}
+	waitBlocked(t, c, looker, lk)
 	must(t, dropper.Commit())
 	wantCode(t, <-lk, errs.UndefinedTable)
 	must(t, looker.Abort())
@@ -697,7 +686,7 @@ func TestDropWaitsForReaders(t *testing.T) {
 		_, err := c.DropTable(ctx, d2, "", "w", false)
 		done <- err
 	}()
-	time.Sleep(20 * time.Millisecond)
+	waitBlocked(t, c, d2, done)
 	must(t, d1.Commit())
 	wantCode(t, <-done, errs.UndefinedTable)
 	must(t, d2.Abort())
@@ -788,4 +777,24 @@ func TestGeneratedNamesUniqueInNamespace(t *testing.T) {
 		t.Fatalf("checks %+v", d.Checks)
 	}
 	must(t, tx.Commit())
+}
+
+// waitBlocked waits until tx is waiting for a lock (polling the lock
+// manager's wait-for graph); it fails if done delivers first (the
+// operation finished without waiting).
+func waitBlocked(t testing.TB, c *Catalog, tx *txn.Txn, done <-chan error) {
+	t.Helper()
+	locks := c.Manager().Locks().(*lock.Manager)
+	deadline := time.Now().Add(30 * time.Second)
+	for len(locks.WaitsFor(tx.Owner())) == 0 {
+		select {
+		case err := <-done:
+			t.Fatalf("finished without waiting: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("transaction did not block:\n%s", locks.Dump())
+		}
+		time.Sleep(time.Millisecond)
+	}
 }

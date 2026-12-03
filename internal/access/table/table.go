@@ -71,6 +71,13 @@
 // mechanism; the hints derived by SatisfiesUpdate inside the Check hook
 // (where the tuple must not be modified) are collected in a txn.Hints and
 // applied after the heap operation released its buffer locks.
+//
+// # Indexes
+//
+// A Table may carry indexes (WithIndexes): Insert and Update add the new
+// row version's entries to every index, checking unique indexes with an
+// MVCC-aware, race-free protocol (23505; see index.go), and IndexScan
+// scans a table through an index.
 package table
 
 import (
@@ -91,11 +98,12 @@ import (
 // for concurrent use by several transactions; each transaction is used by
 // one goroutine at a time.
 type Table struct {
-	m      *txn.Manager
-	rel    *heap.Relation
-	db     uint32
-	relOID uint32
-	tag    lock.Tag
+	m       *txn.Manager
+	rel     *heap.Relation
+	db      uint32
+	relOID  uint32
+	tag     lock.Tag
+	indexes []*Index
 }
 
 // New returns a Table for rel, whose heavyweight locks use database db and
@@ -201,6 +209,9 @@ func (t *Table) Insert(ctx context.Context, tx *txn.Txn, values []types.Datum) (
 	tid, err := t.rel.Insert(values, xid, tx.CurCID())
 	if err != nil {
 		return tuple.InvalidTID, fail(tx, fmt.Errorf("table: insert: %w", err))
+	}
+	if err := t.insertIndexEntries(ctx, tx, tid, values); err != nil {
+		return tuple.InvalidTID, fail(tx, err)
 	}
 	return tid, nil
 }
@@ -429,6 +440,8 @@ func (t *Table) Update(ctx context.Context, tx *txn.Txn, tid tuple.TID, newValue
 	}
 	if res.Status != txn.TMOk {
 		newTID = tuple.InvalidTID
+	} else if err := t.insertIndexEntries(ctx, tx, newTID, newValues); err != nil {
+		return tuple.InvalidTID, res, fail(tx, err)
 	}
 	return newTID, res, nil
 }

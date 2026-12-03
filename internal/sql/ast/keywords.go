@@ -71,7 +71,7 @@ func init() {
 		"characteristics", "commit", "committed", "deallocate", "delete",
 		"discard", "double", "drop", "plans", "prepare", "sequences", "temp",
 		"temporary",
-		"escape", "explain", "filter", "first", "if", "inherit", "insert",
+		"escape", "explain", "filter", "first", "if", "index", "inherit", "insert",
 		"isolation", "key", "last", "level", "local", "locked", "next", "no",
 		"nowait", "nulls", "of", "over", "read", "release", "repeatable",
 		"reset", "restrict", "rollback", "rows", "savepoint", "serializable",

@@ -311,6 +311,37 @@ type DropTableStmt struct {
 	Behavior DropBehavior
 }
 
+// IndexElem is a key column of CREATE INDEX: a column name (Expr nil) or
+// an expression (not supported by the engine), with ordering options.
+type IndexElem struct {
+	Loc
+	Column string // column name ("" for an expression)
+	Expr   Expr   // expression key (parenthesized expression or function call)
+	Dir    SortDir
+	Nulls  NullsOrder
+}
+
+// CreateIndexStmt is CREATE [UNIQUE] INDEX.
+type CreateIndexStmt struct {
+	Loc
+	Unique       bool
+	Concurrently bool
+	IfNotExists  bool
+	Name         string // "" = generated
+	Table        *QualifiedName
+	Method       string // USING method ("" = btree), lower case
+	Columns      []*IndexElem
+}
+
+// DropIndexStmt is DROP INDEX.
+type DropIndexStmt struct {
+	Loc
+	Concurrently bool
+	IfExists     bool
+	Indexes      []*QualifiedName
+	Behavior     DropBehavior
+}
+
 // ---------------------------------------------------------------------------
 // DML
 
@@ -777,6 +808,8 @@ func (*ValuesStmt) stmtNode()              {}
 func (*SetOpStmt) stmtNode()               {}
 func (*CreateTableStmt) stmtNode()         {}
 func (*DropTableStmt) stmtNode()           {}
+func (*CreateIndexStmt) stmtNode()         {}
+func (*DropIndexStmt) stmtNode()           {}
 func (*InsertStmt) stmtNode()              {}
 func (*UpdateStmt) stmtNode()              {}
 func (*DeleteStmt) stmtNode()              {}

@@ -69,6 +69,11 @@ func (a *Analyzer) selectStmt(s *ast.SelectStmt) (plan.Node, error) {
 		if where, err = a.bindBool(s.Where, sc, "WHERE"); err != nil {
 			return nil, err
 		}
+		if sn, ok := input.(*plan.Scan); ok {
+			if is := chooseIndexScan(sn.Table, sn.Alias, sn.Cols, where); is != nil {
+				input = is
+			}
+		}
 		input = &plan.Filter{Input: input, Pred: where}
 	}
 	// FOR UPDATE
@@ -77,11 +82,16 @@ func (a *Analyzer) selectStmt(s *ast.SelectStmt) (plan.Node, error) {
 		if f, ok := scan.(*plan.Filter); ok {
 			scan = f.Input
 		}
-		sn, ok := scan.(*plan.Scan)
-		if !ok {
+		var td *catalog.TableDesc
+		switch sn := scan.(type) {
+		case *plan.Scan:
+			td = sn.Table
+		case *plan.IndexScan:
+			td = sn.Table
+		default:
 			return nil, notSupported("FOR UPDATE is only supported on a single table")
 		}
-		input = &plan.LockRows{Input: input, Table: sn.Table, Where: where, Wait: lockWait}
+		input = &plan.LockRows{Input: input, Table: td, Where: where, Wait: lockWait}
 	}
 	// Target list
 	if len(s.From) == 0 {

@@ -90,6 +90,17 @@ func Walk(v Visitor, node Node) {
 		for _, t := range n.Tables {
 			Walk(v, t)
 		}
+	case *IndexElem:
+		walkOpt(v, n.Expr)
+	case *CreateIndexStmt:
+		Walk(v, n.Table)
+		for _, c := range n.Columns {
+			Walk(v, c)
+		}
+	case *DropIndexStmt:
+		for _, t := range n.Indexes {
+			Walk(v, t)
+		}
 
 	// DML
 	case *InsertStmt:

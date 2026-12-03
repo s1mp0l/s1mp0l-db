@@ -4,7 +4,7 @@ Goal: a relational database written in Go that follows PostgreSQL's design
 wherever reasonable, with **ACID guarantees built in from the start** rather
 than added at the end.
 
-**Status:** M0–M6 are done (see the per-milestone status lines below); M7 is
+**Status:** M0–M7 are done (see the per-milestone status lines below); M8 is
 next. The original prototype (`pkg/storage`) has been replaced.
 
 ## Guiding principles
@@ -219,12 +219,83 @@ Each milestone has a "done when" criterion.
   `PREPARE`/`EXECUTE`; protocol 3.2 (longer cancel keys);
   `pg_hba.conf`-style per-host rules.
 
-### M7 — B+tree indexes
+### M7 — B+tree indexes ✅ done
 - WAL-logged B+tree with concurrent access (Lehman–Yao right-links).
 - `CREATE INDEX`, `PRIMARY KEY`, `UNIQUE` (MVCC-aware uniqueness check).
 - Index scan in the planner.
 - **Done when:** index and heap stay consistent across crash tests; point lookups use the index.
-
+- **Status:** `access/btree` (Lehman–Yao B-link tree modelled on nbtree:
+  high keys and right-links, descents without lock coupling, heap TID as
+  the last key column so every entry is unique, per-column DESC / NULLS
+  FIRST, WAL-logged inserts/splits/new roots with redo, incomplete splits
+  finished by the next inserter, sorted bottom-up build logged as
+  full-page images, forward/backward scans with prefix bounds that are
+  safe against concurrent splits, race-free `InsertUnique` with a
+  heap-visibility callback, an amcheck-like structural `Verify`).
+  `catalog`: `pg_index` (indkey/indoption as int2vector text),
+  `pg_constraint.conindid`, indexes as `pg_class` rows of relkind `i`
+  sharing the relation namespace; transactional `CREATE [UNIQUE] INDEX
+  [IF NOT EXISTS] [name] ON t [USING btree] (cols [ASC|DESC] [NULLS
+  FIRST|LAST])` under a Share lock (blocks writers, not readers), indexing
+  every tuple whose inserter did not abort (so snapshots older than the
+  build find their versions), with CREATE UNIQUE INDEX checking equal keys
+  among the tuples live to a dirty snapshot (23505 "could not create
+  unique index", `Key (...)=(...) is duplicated.`); `DROP INDEX [IF
+  EXISTS]` under AccessExclusive on the table (2BP01 for constraint
+  indexes); `DROP TABLE` drops the indexes; index files follow the
+  pending-drop / orphan-cleanup rules of tables; PostgreSQL's generated
+  names (`t_pkey`, `t_a_key`, `t_a_idx`, numbered while taken); `PRIMARY
+  KEY` / `UNIQUE` in `CREATE TABLE` build their unique indexes (primary
+  key first); table lookups reject index names (42809); `\d` in the
+  shell lists indexes. `access/table`: every new row version (INSERT and
+  every UPDATE — no HOT) gets an entry in every index; unique indexes use
+  `InsertUnique` with a checker built on heap fetch + `SatisfiesDirty`
+  (live row → 23505 `duplicate key value violates unique constraint "t_pkey"`,
+  `Key (id)=(1) already exists.`; running inserter or deleter → wait for
+  it and re-check; aborted inserter → dead), so concurrent inserts of a
+  key wait for each other and the second fails if the first commits, in
+  Read Committed and Repeatable Read alike; checks are immediate per row
+  (non-deferrable), so `UPDATE t SET id = id + 1` can fail exactly as in
+  PostgreSQL. Index scans fetch every entry's heap tuple with the
+  statement snapshot (the index is transaction-unaware). Planner
+  (rule-based until M9): a single-table scan with top-level AND-ed
+  conditions `col =|<|<=|>|>= value`, `BETWEEN`, `col IS NULL` (value:
+  constants, parameters, stable expressions; int4/int8 and text/varchar
+  mixed freely) on an index prefix becomes an index scan (most equality
+  columns, then unique, then range, then narrower index), for `SELECT`,
+  `UPDATE`, `DELETE` and `FOR UPDATE` target scans (EvalPlanQual
+  unchanged), with the whole WHERE clause re-checked above it; `EXPLAIN`
+  shows `Index Scan using t_pkey on t` and `Index Cond: (id = 1)`.
+  Verification: `catalog.VerifyIndexes` / `VerifyTableIndexes` (B+tree
+  structure, every heap tuple not dead to everyone has exactly one entry
+  with its key, every entry points to a tuple with its key, unique keys
+  unique among live tuples; XX002 otherwise). Tests: btree unit,
+  concurrency and crash tests; `indexes.slt` (DDL, names, errors, unique
+  violations, NULLs, multi-column, DESC / NULLS ordering, transactional
+  CREATE/DROP INDEX, EXPLAIN, index paths for UPDATE/DELETE/FOR UPDATE)
+  and `isolation_indexes.slt` (concurrent duplicate inserts committing or
+  aborting, RC and RR, deletes in flight, CREATE/DROP INDEX blocking);
+  a pgx test of 23505 / DETAIL / HINT; a randomized differential test
+  (index scans vs sequential scans on random data, random predicates and
+  random modifications, inside and outside transactions, verifier after
+  each round); and `TestIndexCrash` (concurrent sessions with
+  inserts/updates/key moves/deletes/duplicate attempts on tables with
+  primary keys, unique and secondary indexes, CREATE/DROP INDEX in the
+  mix, checkpoints, MemFS power loss with torn writes and crashes during
+  recovery: the verifier passes, each worker's rows are its acknowledged
+  or in-flight state, index scans equal sequential scans). The catalog
+  and SQL crash tests run the verifier too.
+  Deferred: `CREATE INDEX CONCURRENTLY`, expression and partial indexes,
+  `INCLUDE`, other access methods, `ALTER TABLE ... ADD CONSTRAINT`,
+  deferrable constraints, `ON CONFLICT`; removal of dead index entries
+  and page deletion (VACUUM, M9; LP_DEAD hints only for aborted inserts
+  found by unique checks); index-only scans, bitmap scans, `OR`/`IN`
+  index paths, index scans for joins (parameterized nested loops) and for
+  `ORDER BY` / `LIMIT` (scans can go backward but the planner never asks),
+  cost-based choice between index and sequential scans (M9); indexes on
+  the system catalogs (catalog lookups still scan); FOREIGN KEY (M8); the
+  `kill -9` tests do not exercise indexes (MemFS crash tests do); data
+  directories from before M7 are not upgraded.
 ### M8 — Richer queries
 - Joins (nested loop, hash, merge), `ORDER BY` (external sort), `GROUP BY`,
   aggregates, `LIMIT/OFFSET`, subqueries, `FOREIGN KEY`.

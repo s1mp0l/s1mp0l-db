@@ -445,10 +445,10 @@ func (c *conn) dropPortalsIfIdle() {
 // writeError appends an ErrorResponse (severity "ERROR" or "FATAL").
 func (c *conn) writeError(err error, severity string) {
 	msg := err.Error()
-	var detail string
+	var detail, hint string
 	var e *errs.Error
 	if errors.As(err, &e) {
-		detail = e.Detail
+		detail, hint = e.Detail, e.Hint
 	}
 	c.out.begin('E')
 	c.out.byte('S')
@@ -462,6 +462,10 @@ func (c *conn) writeError(err error, severity string) {
 	if detail != "" {
 		c.out.byte('D')
 		c.out.string(detail)
+	}
+	if hint != "" {
+		c.out.byte('H')
+		c.out.string(hint)
 	}
 	var pe *parser.Error
 	if errors.As(err, &pe) && pe.Position > 0 {

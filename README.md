@@ -2,7 +2,7 @@
 
 A PostgreSQL-inspired relational database written in Go from scratch to learn database internals, with ACID guarantees built in from the start.
 
-**Status:** milestones M0–M6 of the [roadmap](docs/ROADMAP.md) are done: storage, buffer pool, heap tables, a write-ahead log with crash recovery, transactions with MVCC (Read Committed / Repeatable Read, row and table locks, deadlock detection), system catalogs with transactional DDL, a SQL engine (parser, analyzer, Volcano executor, sessions with PostgreSQL transaction semantics), and a network server speaking the PostgreSQL wire protocol, so `psql`, `pgx` and other PostgreSQL clients can connect. B+tree indexes are next (M7). Standard library only (pgx is used by tests), Go 1.24.
+**Status:** milestones M0–M7 of the [roadmap](docs/ROADMAP.md) are done: storage, buffer pool, heap tables, a write-ahead log with crash recovery, transactions with MVCC (Read Committed / Repeatable Read, row and table locks, deadlock detection), system catalogs with transactional DDL, a SQL engine (parser, analyzer, Volcano executor, sessions with PostgreSQL transaction semantics), and a network server speaking the PostgreSQL wire protocol, so `psql`, `pgx` and other PostgreSQL clients can connect, and B+tree indexes (`CREATE INDEX`, enforced `PRIMARY KEY` / `UNIQUE`, index scans). Richer queries are next (M8). Standard library only (pgx is used by tests), Go 1.24.
 
 ## What's Already Implemented ✅
 
@@ -25,7 +25,7 @@ All code lives under `internal/` (commands under `cmd/`):
 | M4 | `access/table` | Transactional table access: insert, scan, update, delete, `SELECT FOR UPDATE` (NOWAIT, SKIP LOCKED), write-conflict waits, EvalPlanQual re-check in Read Committed, serialization failures in Repeatable Read |
 | M4 | `errs` | Errors with PostgreSQL SQLSTATE codes (40001, 40P01, 25P02, ...) |
 | M5 | `sql/ast`, `sql/parser` | SQL lexer, AST and recursive-descent parser (PostgreSQL syntax) |
-| M5 | `catalog` | System catalogs as heap tables (`pg_class`, `pg_attribute`, `pg_type`, `pg_namespace`, `pg_attrdef`, `pg_constraint`, `pg_database`), bootstrap, transactional `CREATE TABLE` / `DROP TABLE`, orphaned-file cleanup |
+| M5 | `catalog` | System catalogs as heap tables (`pg_class`, `pg_attribute`, `pg_type`, `pg_namespace`, `pg_attrdef`, `pg_constraint`, `pg_index`, `pg_database`), bootstrap, transactional `CREATE TABLE` / `DROP TABLE`, orphaned-file cleanup |
 | M5 | `sql/expr` | Typed expressions: PostgreSQL type resolution and coercion rules, three-valued logic, built-in operators and functions |
 | M5 | `sql/analyzer`, `sql/plan` | Semantic analysis against the catalog (names, aliases, `*`, types, defaults, constraints) producing plan trees |
 | M5 | `sql/exec` | Volcano executor: seq scan, filter, projection, nested-loop joins, sort, distinct, limit, set operations, `FOR UPDATE`, insert/update/delete with `RETURNING`, `NOT NULL` / `CHECK` enforcement |
@@ -35,12 +35,14 @@ All code lives under `internal/` (commands under `cmd/`):
 | M6 | `server/pgwire` | PostgreSQL wire protocol v3 server: startup (SSL declined, trust/password/MD5/SCRAM-SHA-256 auth, ParameterStatus, BackendKeyData), simple query with implicit transactions, extended query (Parse/Bind/Describe/Execute with row limits, text and binary formats), SQLSTATE errors and notices, CancelRequest, connection limit, graceful shutdown |
 | M6 | `sql/session` (`extended.go`) | Prepared statements with parameter type inference, `ExecSimple` (multi-statement strings in one implicit transaction), `DEALLOCATE`, `DISCARD` |
 | M6 | `cmd/s1mp0ld` | The database server: TCP and Unix-socket listeners, checkpoint and clean shutdown on SIGINT/SIGTERM |
+| M7 | `access/btree` | B+tree access method: Lehman–Yao B-link tree (right-links, high keys, concurrent descents without lock coupling), heap TID as tie-breaker, WAL-logged splits with incomplete-split repair, race-free unique-insert protocol, sorted bottom-up build, ordered scans with bounds, structural verifier |
+| M7 | `catalog`, `access/table`, `sql/analyzer`, `sql/exec` | `pg_index`, transactional `CREATE [UNIQUE] INDEX` / `DROP INDEX`, `PRIMARY KEY` / `UNIQUE` backed by unique indexes (MVCC-aware checks, 23505 with PostgreSQL's messages), index maintenance on every new row version, index scans for `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IS NULL` on index prefixes (also for `UPDATE`/`DELETE`/`FOR UPDATE`), `EXPLAIN` with `Index Scan ... Index Cond`, an amcheck-like heap↔index verifier |
 
-Durability is tested end to end in `internal/test/crash`: randomized crashes with torn writes (including crashes during recovery) and real `kill -9` of a child process. After recovery every acknowledged change is present and every page passes its checksum. Concurrent bank transfers survive the same crashes with the total balance intact, every acknowledged commit present and no transaction half-applied; random SQL workloads (DDL, DML, committed and rolled-back blocks) recover to exactly their committed state. The isolation tests in `access/table` and the SQL isolation scenarios in `internal/test/sqllogic/testdata/isolation.slt` mirror PostgreSQL's documented behaviour at each level.
+Durability is tested end to end in `internal/test/crash`: randomized crashes with torn writes (including crashes during recovery) and real `kill -9` of a child process. After recovery every acknowledged change is present and every page passes its checksum. Concurrent bank transfers survive the same crashes with the total balance intact, every acknowledged commit present and no transaction half-applied; random SQL workloads (DDL, DML, committed and rolled-back blocks) recover to exactly their committed state, and concurrent workloads on tables with primary keys, unique constraints and secondary indexes (with `CREATE`/`DROP INDEX` in the mix) recover with every index consistent with its table (checked by the verifier) and unique keys unique. The isolation tests in `access/table` and the SQL isolation scenarios in `internal/test/sqllogic/testdata/isolation.slt` mirror PostgreSQL's documented behaviour at each level.
 
 ### SQL supported so far
 
-`CREATE TABLE [IF NOT EXISTS]` (`NOT NULL`, `DEFAULT`, `CHECK`, `PRIMARY KEY`/`UNIQUE` recorded but not yet enforced — M7), `DROP TABLE [IF EXISTS]`, `INSERT ... VALUES / SELECT / DEFAULT VALUES`, `UPDATE ... SET ... WHERE`, `DELETE ... WHERE`, `RETURNING`, `SELECT [DISTINCT [ON]] ... FROM` tables, subqueries and `[INNER|LEFT|RIGHT|CROSS] JOIN ... ON` / comma joins `WHERE ... ORDER BY ... LIMIT/OFFSET [FOR UPDATE [NOWAIT|SKIP LOCKED]]`, `VALUES`, `UNION/INTERSECT/EXCEPT [ALL]`, `EXPLAIN`, `BEGIN/START TRANSACTION [ISOLATION LEVEL ...] [READ ONLY]`, `COMMIT/END`, `ROLLBACK/ABORT`, `SET TRANSACTION`, `SET/RESET/SHOW` for a few settings (`transaction_isolation`, `default_transaction_isolation`, `statement_timeout`, ...), `DEALLOCATE`, `DISCARD`. The catalogs are queryable (`SELECT relname FROM pg_class`). Aggregates, `GROUP BY` and subquery expressions come with M8.
+`CREATE TABLE [IF NOT EXISTS]` (`NOT NULL`, `DEFAULT`, `CHECK`, `PRIMARY KEY`, `UNIQUE`), `DROP TABLE [IF EXISTS]`, `CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON t [USING btree] (col [ASC|DESC] [NULLS FIRST|LAST], ...)`, `DROP INDEX [IF EXISTS]`, `INSERT ... VALUES / SELECT / DEFAULT VALUES`, `UPDATE ... SET ... WHERE`, `DELETE ... WHERE`, `RETURNING`, `SELECT [DISTINCT [ON]] ... FROM` tables, subqueries and `[INNER|LEFT|RIGHT|CROSS] JOIN ... ON` / comma joins `WHERE ... ORDER BY ... LIMIT/OFFSET [FOR UPDATE [NOWAIT|SKIP LOCKED]]`, `VALUES`, `UNION/INTERSECT/EXCEPT [ALL]`, `EXPLAIN`, `BEGIN/START TRANSACTION [ISOLATION LEVEL ...] [READ ONLY]`, `COMMIT/END`, `ROLLBACK/ABORT`, `SET TRANSACTION`, `SET/RESET/SHOW` for a few settings (`transaction_isolation`, `default_transaction_isolation`, `statement_timeout`, ...), `DEALLOCATE`, `DISCARD`. The catalogs are queryable (`SELECT relname FROM pg_class`). Aggregates, `GROUP BY` and subquery expressions come with M8.
 
 ## How to Run
 
@@ -83,15 +85,28 @@ s1mp0l=> SELECT * FROM accounts ORDER BY id;
 s1mp0l=> UPDATE accounts SET balance = balance - 200 WHERE id = 1;
 ERROR:  23514: new row for relation "accounts" violates check constraint "accounts_balance_check"
 DETAIL:  Failing row contains (1, alice, -100).
+s1mp0l=> INSERT INTO accounts VALUES (1, 'carol', 5);
+ERROR:  23505: duplicate key value violates unique constraint "accounts_pkey"
+DETAIL:  Key (id)=(1) already exists.
+s1mp0l=> EXPLAIN SELECT owner FROM accounts WHERE id = 2;
+                       QUERY PLAN
+--------------------------------------------------------
+ Project: owner
+   ->  Filter: (id = 2)
+         ->  Index Scan using accounts_pkey on accounts
+               Index Cond: (id = 2)
+(4 rows)
 ```
 
-Meta-commands of the embedded shell: `\dt` (list tables), `\d name` (describe a table), `\?`, `\q`. In `psql`, queries, transactions, `\conninfo`, `\bind` (psql 16+) and Ctrl-C cancellation work; `\d`-style commands do not yet (they query catalog views and functions the server does not have).
+Data directories created before M7 lack the `pg_index` catalog and must be re-created (there is no catalog upgrade path).
+
+Meta-commands of the embedded shell: `\dt` (list tables), `\d name` (describe a table and its indexes), `\?`, `\q`. In `psql`, queries, transactions, `\conninfo`, `\bind` (psql 16+) and Ctrl-C cancellation work; `\d`-style commands do not yet (they query catalog views and functions the server does not have).
 
 ## Roadmap 🔄
 
 See **[docs/ROADMAP.md](docs/ROADMAP.md)** for the architecture, key design
-decisions and milestones M0–M10. Next up is M7: B+tree indexes with
-`PRIMARY KEY`/`UNIQUE` enforcement and index scans.
+decisions and milestones M0–M10. Next up is M8: aggregates, `GROUP BY`,
+subqueries, hash and merge joins, `FOREIGN KEY`.
 
 ## What We're Learning
 

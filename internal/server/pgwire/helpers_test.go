@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/s1mp0l/s1mp0l-db/internal/catalog"
+	"github.com/s1mp0l/s1mp0l-db/internal/lock"
 	"github.com/s1mp0l/s1mp0l-db/internal/server/pgwire"
 	"github.com/s1mp0l/s1mp0l-db/internal/sql/session"
 	"github.com/s1mp0l/s1mp0l-db/internal/storage/vfs"
@@ -114,4 +116,22 @@ func wantCode(t testing.TB, err error, code string) *pgconn.PgError {
 var allModes = []pgx.QueryExecMode{
 	pgx.QueryExecModeCacheStatement, pgx.QueryExecModeCacheDescribe, pgx.QueryExecModeDescribeExec,
 	pgx.QueryExecModeExec, pgx.QueryExecModeSimpleProtocol,
+}
+
+// waitLockWaiters waits until at least n lock requests are queued in the
+// lock manager (a session really is blocked, not just about to block).
+func (ts *testServer) waitLockWaiters(n int) {
+	ts.t.Helper()
+	locks := ts.db.Catalog().Manager().Locks().(*lock.Manager)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		dump := locks.Dump()
+		if strings.Count(dump, "waiting[") >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			ts.t.Fatalf("fewer than %d lock waiters:\n%s", n, dump)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
